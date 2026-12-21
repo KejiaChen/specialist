@@ -24,6 +24,22 @@ SCORES = (
 TABLES = ("reconstruction.csv", "summary.csv")
 
 
+def uses_legacy_audio_window(row):
+  """Older Workbench reports point to state cut at the first end-tone onset."""
+  path = Path(row.get("state_rrd", ""))
+  return path.parent.parent.name == "audio_state"
+
+
+def require_speed_pairs(rows, trials):
+  stale = [
+    n
+    for n in trials
+    if rows[n]["status"] == "pass" and rows[n].get("signal") != "speed"
+  ]
+  if stale:
+    raise ValueError("精度比较前请重新运行线速度时间配对：" + " ".join(stale))
+
+
 def read_table(path):
   with path.open(newline="") as stream:
     reader = csv.DictReader(stream)

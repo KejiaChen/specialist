@@ -43,31 +43,19 @@ def read_mocap_layer(rrd_path: Path) -> dict[str, MotiveBody]:
     columns = batch.schema.names
     if schema.TIMELINE not in columns or "Transform3D:translation" not in columns:
       continue
-    times.setdefault(name, []).append(
-      np.array(
-        [
-          v.value / schema.NS_PER_SECOND
-          for v in batch.column(columns.index(schema.TIMELINE))
-        ],
-        dtype=np.float64,
+    times.setdefault(name, []).append(schema.seconds(batch.column(schema.TIMELINE)))
+    for dest, column, width in (
+      (positions, "Transform3D:translation", 3),
+      (quaternions, "Transform3D:quaternion", 4),
+    ):
+      # Each row is a singleton list of fixed-size float vectors.
+      vectors = batch.column(column)
+      if not np.all(vectors.value_lengths().to_numpy() == 1):
+        raise ValueError(f"{name}: expected one {column} per tracked frame")
+      values = vectors.flatten().flatten().to_numpy(zero_copy_only=False)
+      dest.setdefault(name, []).append(
+        values.reshape(len(vectors), width).astype(np.float64)
       )
-    )
-    positions.setdefault(name, []).append(
-      np.array(
-        [
-          np.asarray(v, dtype=np.float64).reshape(3)
-          for v in batch.column(columns.index("Transform3D:translation")).to_pylist()
-        ]
-      )
-    )
-    quaternions.setdefault(name, []).append(
-      np.array(
-        [
-          np.asarray(v, dtype=np.float64).reshape(4)
-          for v in batch.column(columns.index("Transform3D:quaternion")).to_pylist()
-        ]
-      )
-    )
   bodies = {}
   for name in times:
     order = np.argsort(np.concatenate(times[name]), kind="stable")
@@ -285,7 +273,7 @@ def read_body_slots(rrd_path: Path, slots: list[str]) -> dict[str, str]:
   return recorded
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("run_rrd", type=Path, help="the session's estimate layer")
   ap.add_argument("mocap_rrd", type=Path, help="convert_mocap.py mocap-layer rrd")
@@ -315,12 +303,22 @@ def main() -> None:
     default=None,
     help="measured body-frame lever arm in meters; bypasses the estimate",
   )
-  ap.add_argument("--time-window", nargs=2, type=float, metavar=("START", "END"),
-                  help="score only keyframes within this inclusive video-time interval (seconds)")
-  args = ap.parse_args()
-  if args.time_window is not None and (args.cross_arm or not np.isfinite(args.time_window).all()
-                                       or args.time_window[0] >= args.time_window[1]):
-    ap.error("--time-window requires a finite increasing interval and single-arm scoring")
+  ap.add_argument(
+    "--time-window",
+    nargs=2,
+    type=float,
+    metavar=("START", "END"),
+    help="score only keyframes within this inclusive video-time interval (seconds)",
+  )
+  args = ap.parse_args(argv)
+  if args.time_window is not None and (
+    args.cross_arm
+    or not np.isfinite(args.time_window).all()
+    or args.time_window[0] >= args.time_window[1]
+  ):
+    ap.error(
+      "--time-window requires a finite increasing interval and single-arm scoring"
+    )
 
   run = read_keyframe_poses(args.run_rrd)
   bodies = read_mocap_layer(args.mocap_rrd)
@@ -429,7 +427,13 @@ def main() -> None:
     poses[n] = np.eye(4)
     poses[n, :3, :3] = refined.rotation.T @ ghost_rot[n]
     poses[n, :3, 3] = ghost_pos[n]
-  np.savez(args.out_npz, poses=poses, times=kf_times[idx], ate_mm=refined.ate_mm, lever_m=lever_arm)
+  np.savez(
+    args.out_npz,
+    poses=poses,
+    times=kf_times[idx],
+    ate_mm=refined.ate_mm,
+    lever_m=lever_arm,
+  )
 
 
 if __name__ == "__main__":

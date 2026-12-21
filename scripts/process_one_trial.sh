@@ -117,8 +117,8 @@ done
 
 processed_dir=${SPECIALIST_PROCESSED_ROOT:-"$default_processed"}
 if [[ $processed_dir != "$default_processed" ]]; then
-  [[ ${processed_dir%/*} == "$default_processed" && ${processed_dir##*/} =~ ^anchors_[0-9.,_]+$ ]] ||
-    die "备用重建目录须位于本 setup 的 processed/anchors_* 下。"
+  [[ ${processed_dir%/*} == "$default_processed" && ( ${processed_dir##*/} =~ ^anchors_[0-9.,_]+$ || ${processed_dir##*/} =~ ^rebuild_[0-9]+$ ) ]] ||
+    die "备用重建目录须位于本 setup 的 processed/anchors_* 或 processed/rebuild_<时间戳> 下。"
 fi
 output_parent="$processed_dir$mode_suffix"
 output="$output_parent/$trial"
@@ -127,7 +127,7 @@ for directory in "$setup_dir" "$default_processed" "$processed_dir" "$output_par
     require_data_dir "$directory"
   fi
 done
-# 配对可能已发布单机 base。只接续这个阶段，完整或其他已有输出仍受保护。
+# 旧版配对可能已发布单机 base。只接续这个阶段，完整或其他已有输出仍受保护。
 reuse_base=false
 if [[ -e $output || -L $output ]]; then
   require_data_dir "$output"
@@ -170,7 +170,7 @@ printf '%s %s\n' "$anchor_ids" "$anchor_size" > "$reports/reconstruction_anchors
 
 check_raw() {
   local lens codec width height stream master
-  sha256sum -- "${lenses[@]}" > "$reports/raw_sha256.txt" || return 1
+  "$root/.venv/bin/python" "$root/src/specialist/loader/source_cache.py" "${lenses[@]}" > "$reports/raw_sha256.txt" || return 1
   for lens in "${lenses[@]}"; do
     printf '检查 %s\n' "$lens"
     stream="$(ffprobe -v error -select_streams v:0 \
@@ -267,11 +267,15 @@ scratch="$(mktemp -d -- "$output_parent/.$trial.state.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 state_failed=false
 if $write_state; then
+  state_layer=$("$root/.venv/bin/python" -c '
+from scripts.process_workbench.image_config import CURRENT, STATE_HZ
+from specialist_dataset.schema import state_layer
+print(state_layer(CURRENT.scale, STATE_HZ))')
   if ! run_step '训练 state' state.log env TMPDIR="$scratch" uv run --no-sync \
     python scripts/state.py --base "$output/base/$session.rrd" \
     --estimate "$output/estimate/$session.rrd" --output-dir "$output"; then
     state_failed=true
-  elif [[ ! -s "$output/state_s8_r100/$session.rrd" ]]; then
+  elif [[ ! -s "$output/$state_layer/$session.rrd" ]]; then
     state_failed=true
   fi
 fi

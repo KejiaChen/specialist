@@ -32,7 +32,10 @@ _SYNC_MIN_PEAK_RATIO = 1.2
 # How far a body's correlation must lead the runner-up camera's.
 _MIN_CAMERA_MARGIN = 0.15
 # Peaks nearer than this to the winner are the same peak, not a rival.
-_SYNC_PEAK_EXCLUSION = 1.0
+_SYNC_PEAK_EXCLUSION_MS = 1000
+_OFFSET_LIMIT_MS = 2000
+_OFFSET_STEP_MS = 20
+_MIN_OVERLAP_FRACTION = 0.75
 
 # Outlier limit: error floor plus this many MADs, the MAD at least tolerance x floor.
 _ERROR_OUTLIER_MADS = 8.0
@@ -42,8 +45,6 @@ _ERROR_FLOOR_TOLERANCE = 0.05
 _PROFILE_CUTOFF = 5.0
 # Thinning the gyro costs nothing: it runs far above the profile's bandwidth.
 _PROFILE_DECIMATION = 10
-# Refine until the clock is quantized well under a mocap frame.
-_OFFSET_RESOLUTION = 5e-5
 
 
 @dataclass
@@ -140,6 +141,11 @@ class SyncResult:
   second_corr: float
   # How far this camera's correlation led the runner-up camera's.
   margin: float = float("inf")
+  overlap_fraction: float = 0.0
+
+  def vicon_time(self, session_s: float) -> float:
+    """Time on the Vicon clock at an event on the X3 session clock."""
+    return session_s * self.rate + self.offset
 
   @property
   def peak_ratio(self) -> float:
@@ -171,7 +177,9 @@ def _lowpass(times: Float64Array, values: Float64Array, cutoff: float) -> Float6
   return filtered
 
 
-def gyro_profile(base: Path, slot: str) -> Profile | None:
+def gyro_profile(
+  base: Path, slot: str, window: tuple[float, float] | None = None
+) -> Profile | None:
   """The low-passed gyro rate magnitude, blind to IMU mounting; None if absent."""
   times, values = [], []
   content = f"/{schema.imu_signal(slot, 'gyro')}"
@@ -202,6 +210,10 @@ def gyro_profile(base: Path, slot: str) -> Profile | None:
     return None
   t = np.concatenate(times)
   order = np.argsort(t, kind="stable")
+  if window is not None:
+    order = order[(t[order] >= window[0]) & (t[order] <= window[1])]
+    if len(order) < 16:
+      return None
   t = t[order]
   magnitude = np.linalg.norm(np.concatenate(values)[order], axis=1)
   keep = slice(None, None, _PROFILE_DECIMATION)
@@ -251,55 +263,48 @@ def correlator(capture: Profile, mocap: Profile) -> Callable[[float, float], flo
   """How well the two profiles line up under ``mocap = capture * rate + offset``."""
 
   def correlation(offset: float, rate: float) -> float:
-    resampled = np.interp(
-      capture.times * rate + offset, mocap.times, mocap.values, left=0, right=0
-    )
-    if np.std(resampled) < 1e-9:
+    times = capture.times * rate + offset
+    inside = (times >= mocap.times[0]) & (times <= mocap.times[-1])
+    if np.count_nonzero(inside) < 2:
       return -1.0
-    return float(np.corrcoef(capture.values, resampled)[0, 1])
+    # Both means and both norms must use the same shared samples.
+    x = capture.values[inside]
+    y = np.interp(times[inside], mocap.times, mocap.values)
+    if np.std(x) < 1e-9 or np.std(y) < 1e-9:
+      return -1.0
+    return float(np.corrcoef(x, y)[0, 1])
 
   return correlation
 
 
 def scan_offset(
-  capture: Profile, mocap: Profile, min_overlap_fraction: float = 0.0
+  capture: Profile,
+  mocap: Profile,
+  min_overlap_fraction: float = _MIN_OVERLAP_FRACTION,
+  *,
+  offset_origin_s: float = 0.0,
 ) -> SyncResult:
-  """Coarse-to-fine offset search at unit rate, also scoring the rival coarse peak."""
+  """Scan Vicon time at the reference event, returning a session-clock offset."""
+  # Integer milliseconds include both endpoints and anchor the grid at zero.
+  grid_ms = np.arange(-_OFFSET_LIMIT_MS, _OFFSET_LIMIT_MS + 1, _OFFSET_STEP_MS)
+  offsets = grid_ms / 1000.0 - offset_origin_s
+  c0, c1 = capture.times[[0, -1]]
+  m0, m1 = mocap.times[[0, -1]]
+  shorter = min(c1 - c0, m1 - m0)
+  overlap = np.minimum(c1 + offsets, m1) - np.maximum(c0 + offsets, m0)
+  # Allow roundoff at exactly the requested coverage, never shift a grid point.
+  eligible = (overlap > 0) & (overlap + 1e-12 >= shorter * min_overlap_fraction)
+  if not np.any(eligible):
+    return SyncResult(-1.0, -offset_origin_s, 1.0, -1.0, -1.0)
+  offsets, grid_ms = offsets[eligible], grid_ms[eligible]
   correlation = correlator(capture, mocap)
-  coarse_offsets = np.arange(
-    mocap.times[0] - capture.times[-1], mocap.times[-1] - capture.times[0], 0.05
-  )
-  # At unit clock rate, the intervals overlap by at least D precisely when
-  # mocap_start + D - capture_end <= offset <= mocap_end - D - capture_start.
-  lower, upper = -np.inf, np.inf
-  if min_overlap_fraction:
-    shorter = min(np.ptp(capture.times), np.ptp(mocap.times))
-    if shorter <= 0:
-      return SyncResult(-1.0, 0.0, 1.0, 0.0, 1.0)
-    required = min_overlap_fraction * shorter
-    lower = (mocap.times[0] - capture.times[-1]) + required
-    upper = (mocap.times[-1] - capture.times[0]) - required
-    # Include both endpoints, even when neither falls on a coarse grid sample.
-    interior = coarse_offsets[(coarse_offsets > lower) & (coarse_offsets < upper)]
-    coarse_offsets = np.unique(np.r_[lower, interior, upper])
-  elif len(coarse_offsets) < 2:
-    return SyncResult(-1.0, 0.0, 1.0, 0.0, 1.0)
-  coarse = np.array([correlation(float(o), 1.0) for o in coarse_offsets])
-  peak = int(np.argmax(coarse))
-  away = np.abs(coarse_offsets - coarse_offsets[peak]) > _SYNC_PEAK_EXCLUSION
-  second = float(coarse[away].max()) if away.any() else -1.0
-  best = (float(coarse[peak]), float(coarse_offsets[peak]), 1.0)
-  span, step = 0.05, 0.005
-  while step > _OFFSET_RESOLUTION:
-    _, offset, rate = best
-    grid = [
-      (correlation(offset + do, rate), offset + do, rate)
-      for do in np.arange(-span, span + step, step)
-      if lower <= offset + do <= upper
-    ]
-    best = max([best, *grid], key=lambda x: x[0])
-    span, step = span / 4, step / 4
-  return SyncResult(best[0], best[1], best[2], float(coarse[peak]), second)
+  scores = np.array([correlation(float(o), 1.0) for o in offsets])
+  peak = int(np.argmax(scores))
+  away = np.abs(grid_ms - grid_ms[peak]) > _SYNC_PEAK_EXCLUSION_MS
+  second = float(scores[away].max()) if away.any() else -1.0
+  best = float(scores[peak])
+  coverage = float(overlap[eligible][peak] / shorter)
+  return SyncResult(best, float(offsets[peak]), 1.0, best, second, overlap_fraction=coverage)
 
 
 def session_clock(paired: dict[str, tuple[str, SyncResult]]) -> SyncResult:
@@ -328,13 +333,20 @@ def session_times(times: Float64Array, sync: SyncResult) -> Float64Array:
 def pair_bodies(
   captures: dict[str, Profile],
   mocaps: dict[str, Profile],
-  min_overlap_fraction: float = 0.0,
+  min_overlap_fraction: float = _MIN_OVERLAP_FRACTION,
+  *,
+  offset_origin_s: float = 0.0,
 ) -> dict[str, tuple[str, SyncResult]]:
   """Each body's best-correlated capture; exits when two accepted bodies claim one."""
   paired: dict[str, tuple[str, SyncResult]] = {}
   for name, mocap in sorted(mocaps.items()):
     scored = [
-      (slot, scan_offset(capture, mocap, min_overlap_fraction))
+      (
+        slot,
+        scan_offset(
+          capture, mocap, min_overlap_fraction, offset_origin_s=offset_origin_s
+        ),
+      )
       for slot, capture in sorted(captures.items())
     ]
     slot, sync = max(scored, key=lambda pair: pair[1].corr)
@@ -371,48 +383,36 @@ def pair_bodies(
   return paired
 
 
-def choose_signal(
-  base: Path,
+def pair_linear_speed(
   bodies: dict[str, MotiveBody],
-  run: KeyframePoses | None,
-  min_overlap_fraction: float = 0.0,
-) -> tuple[str, dict[str, tuple[str, SyncResult]]]:
-  """Pair on rotation rate unless it fails, then on speed, which needs ``run``."""
-  print("pairing on rotation rate (gyro):")
-  captures = {s: p for s in _slots(base) if (p := gyro_profile(base, s))}
-  omegas = {n: p for n, b in bodies.items() if (p := body_omega_profile(b))}
-  rotation = (
-    pair_bodies(captures, omegas, min_overlap_fraction) if captures and omegas else {}
-  )
-  best = max((s.corr for _, s in rotation.values()), default=-1.0)
-  if rotation and all(sync.ok for _, sync in rotation.values()):
-    return "rotation", rotation
-  if run is None:
-    raise SystemExit(
-      f"rotation rate correlates at only {best:.3f}; the take's orientation "
-      f"cannot carry the sync, so pass --estimate to fall back to its positions"
-    )
-  print(
-    f"rotation rate correlates at only {best:.3f}; the rigid-body definition "
-    f"leaves this take's orientation unusable, falling back to speed:"
-  )
-  speeds = {
-    t: p
-    for t in run.slots
-    if (
-      p := solved_speed_profile(run.kf_times_by_slot[t], run.kf_translations_by_slot[t])
-    )
-  }
-  window = float(np.median(np.diff(run.kf_times_by_slot[run.slots[0]])))
+  run: KeyframePoses,
+  min_overlap_fraction: float = _MIN_OVERLAP_FRACTION,
+  capture_window: tuple[float, float] | None = None,
+  *,
+  offset_origin_s: float = 0.0,
+) -> dict[str, tuple[str, SyncResult]]:
+  """Match reconstructed X3 and Vicon linear speeds on their original clocks."""
+  print("pairing on linear speed:")
+  speeds = {}
+  for slot in run.slots:
+    times, positions = run.kf_times_by_slot[slot], run.kf_translations_by_slot[slot]
+    if capture_window is not None:
+      # A keyframe at the end cue's onset already belongs to the cue.
+      inside = (times >= capture_window[0]) & (times < capture_window[1])
+      times, positions = times[inside], positions[inside]
+    profile = solved_speed_profile(times, positions)
+    if profile is not None:
+      if not speeds:
+        window = float(np.median(np.diff(times)))
+      speeds[slot] = profile
+  if not speeds:
+    return {}
   body_speeds = {
     n: p for n, b in bodies.items() if (p := body_speed_profile(b, window))
   }
-  return "speed", pair_bodies(speeds, body_speeds, min_overlap_fraction)
-
-
-def _slots(base: Path) -> list[str]:
-  """The camera slots the base recording carries."""
-  return schema.slots_in(RrdReader(str(base)).store().schema().entity_paths())
+  return pair_bodies(
+    speeds, body_speeds, min_overlap_fraction, offset_origin_s=offset_origin_s
+  )
 
 
 def base_tag_ids(estimate_rrd: Path | None) -> dict[str, int]:
@@ -502,22 +502,38 @@ def main() -> None:
   ap.add_argument(
     "--estimate",
     type=Path,
-    default=None,
-    help="the session's estimate layer, needed only to fall back to positions "
-    "when the take's orientation cannot carry the sync",
+    help="the session's reconstructed X3 positions, required for linear-speed matching",
   )
   ap.add_argument("--overwrite", action="store_true", help="replace an existing layer")
   ap.add_argument(
+    "--audio-source",
+    type=Path,
+    help="match X3 speed from the end of the start cue to the onset of the end cue",
+  )
+  ap.add_argument(
     "--min-overlap-fraction",
     type=float,
-    default=0.0,
-    help="minimum overlap as a fraction of the shorter motion profile (0 to 1)",
+    default=_MIN_OVERLAP_FRACTION,
+    help="minimum overlap as a fraction of the shorter motion profile (default: %(default)s)",
   )
   args = ap.parse_args()
   if not 0 <= args.min_overlap_fraction <= 1:
     ap.error("--min-overlap-fraction must be between 0 and 1")
 
-  session_id = SessionRecording(args.base_rrd).session_id
+  recording = SessionRecording(args.base_rrd)
+  session_id = recording.session_id
+  timing = None
+  capture_window = None
+  if args.audio_source is not None:
+    timing = recording.audio_marker_timing(args.audio_source)
+    capture_window = timing.pairing_window
+    print(f"X3 start tone onset (session s): {timing.start_onset_s:.6f}")
+    print(
+      f"X3 audio window (session s): {capture_window[0]:.6f} .. {capture_window[1]:.6f}"
+    )
+    print(
+      f"X3 end tone excluded from pairing (state marker ends at {timing.window[1]:.6f}s)"
+    )
   out_path = args.output_dir / "paired_mocap" / f"{session_id}.rrd"
   if out_path.exists() and not args.overwrite:
     raise SystemExit(
@@ -525,17 +541,32 @@ def main() -> None:
       f"layer must also be re-registered, or its byte-range index goes stale)"
     )
   bodies = read_motive_csv(args.mocap_csv)
-  run = read_keyframe_poses(args.estimate) if args.estimate is not None else None
-  signal, paired = choose_signal(args.base_rrd, bodies, run, args.min_overlap_fraction)
+  if args.estimate is None:
+    print("Linear-speed pairing requires a matching X3 trajectory (--estimate).")
+    raise SystemExit(3)  # Batch status needs_estimate, after input/window validation.
+  run = read_keyframe_poses(args.estimate)
+  origin = timing.start_onset_s if timing is not None else 0.0
+  print(
+    f"Offset search relative to {'start tone' if timing else 'session start'}: "
+    f"±{_OFFSET_LIMIT_MS} ms, step={_OFFSET_STEP_MS} ms, "
+    f"min_overlap_fraction={args.min_overlap_fraction:g}, shared samples only"
+  )
+  paired = pair_linear_speed(
+    bodies, run, args.min_overlap_fraction, capture_window, offset_origin_s=origin
+  )
   if not paired:
     raise SystemExit("no rigid body could be matched to a capture")
 
   session = session_clock(paired)
+  if timing is not None:
+    # Vicon time at the first start pulse. Keep the RRD on the session clock.
+    audio_offset = session.vicon_time(timing.start_onset_s)
+    print(f"start tone offset (Vicon s): {audio_offset:+.5f}")
   spread = max(
     abs(sync.offset - session.offset) for _, sync in paired.values() if sync.ok
   )
   print(
-    f"session clock ({signal}): offset={session.offset:.5f}s "
+    f"session clock (speed): offset={session.offset:.5f}s "
     f"corr={session.corr:.3f} (accepted bodies spread {1e3 * spread:.1f} ms)"
   )
   out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -545,7 +576,7 @@ def main() -> None:
     bodies,
     paired,
     session,
-    signal,
+    "speed",
     args.mocap_csv.name,
     base_tag_ids(args.estimate),
   )

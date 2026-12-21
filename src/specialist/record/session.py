@@ -14,6 +14,7 @@ from specialist_dataset.poses import quats_to_matrices
 from specialist_dataset.read import Recording, lens_from_row
 from specialist_dataset.state import nearest
 
+from specialist.loader.audio_markers import AudioTiming, video_marker_timing
 from specialist.vi_ba.build import LensSetup
 from specialist.vi_ba.imu import ImuSamples
 
@@ -102,6 +103,20 @@ class SessionRecording:
     if not slots:
       raise ValueError(f"{self.path} holds no /{schema.CAMERA_ROOT}/<slot> video")
     return slots
+
+  def audio_marker_timing(self, source: Path) -> AudioTiming:
+    """The single X3's start and end markers on the original session clock."""
+    slots = self.slots
+    if len(slots) != 1:
+      raise ValueError("音频标记模式需要单机 X3 录像")
+    capture = self._recording.row(schema.camera(slots[0]))
+    if capture.get("source") != [source.name]:
+      raise ValueError(f"音频原片与 base 的来源不匹配：{source}")
+    shift = float(np.asarray(capture["clock_shift"]).item())
+    return video_marker_timing(source).shifted(shift)
+
+  def audio_marker_window(self, source: Path) -> tuple[float, float]:
+    return self.audio_marker_timing(source).window
 
   def lens_times(self, slot: str, lens: str) -> Float64Array:
     """One lens's frame times (s), one per encoded sample."""

@@ -47,11 +47,31 @@ def matches_anchors(path: Path, reader: RrdReader, ids: str, size: str) -> bool:
   )
 
 
-if __name__ == "__main__":
-  ids, size, session, *paths = sys.argv[1:]
-  for path in map(Path, paths):
+def estimate_candidates(layout, trial, session, ids, size):
+  for folder in layout.reconstruction_folders(trial, ids, size):
+    yield folder / "estimate" / f"{session}.rrd"
+  yield layout.pairing / "linear_speed/estimate" / f"{session}.rrd"
+
+
+def select_estimate(paths, session, ids, size):
+  for path in paths:
     if path.exists():
       if matches_anchors(path, recording(path, session), ids, size):
-        print(path)
-        break
+        return path
       print(f"跳过锚点配置不符的轨迹：{path}", file=sys.stderr)
+  return None
+
+
+if __name__ == "__main__":
+  from dataset_layout import DatasetLayout
+
+  ids, size, session, *inputs = sys.argv[1:]
+  if inputs and all(Path(value).suffix == ".rrd" for value in inputs):
+    # An already-running batch can still supply the original explicit candidates.
+    paths = list(map(Path, inputs))
+  else:
+    dataset, trial = inputs
+    layout = DatasetLayout(Path(dataset), "single")
+    paths = estimate_candidates(layout, trial, session, ids, size)
+  if estimate := select_estimate(paths, session, ids, size):
+    print(estimate)

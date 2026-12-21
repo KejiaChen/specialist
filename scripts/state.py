@@ -49,13 +49,17 @@ from specialist_dataset.state import (
 )
 from specialist_dataset.trim import trim_manifest_path
 
-from specialist.loader.audio_markers import video_marker_window
 from specialist.record.asset import resolve_urdf_path, urdf_sha
 from specialist.record.layer import git_sha
 from specialist.record.session import SessionRecording, fps_from_times
 from specialist.vi_ba.features import cpu_budget
 from specialist.vi_ba.geometry import canonical
 from specialist.vi_ba.single_camera import stage_timer
+
+if __package__:
+  from .process_workbench.image_config import CURRENT, STATE_HZ
+else:
+  from process_workbench.image_config import CURRENT, STATE_HZ
 
 Float64Array = npt.NDArray[np.float64]
 Int64Array = npt.NDArray[np.int64]
@@ -76,10 +80,10 @@ class Args:
   output_dir: Path = Path("logs")
 
   # Lens pixels per stored pixel.
-  scale: int = 8
+  scale: int = CURRENT.scale
 
   # Rows per second: the rate a policy's loop runs at.
-  f_row: float = 100.0
+  f_row: float = float(STATE_HZ)
 
   # Seconds kept clear of the bracket gestures at each end of the window.
   margin: float = 1.0
@@ -92,6 +96,13 @@ class Args:
 
   # Original single-camera master INSV carrying the start/end markers.
   audio_source: Path | None = None
+
+  # Confirmed audio boundaries on this trial base's original X3 video clock.
+  trial_manifest: Path | None = None
+
+  @property
+  def uses_audio_window(self) -> bool:
+    return self.audio_source is not None or self.trial_manifest is not None
 
 
 @contextmanager
@@ -309,8 +320,8 @@ def layer_account(
     "scale": args.scale,
     "mask_radius": MASK_RADIUS,
     "side": _LENS,
-    "margin": args.margin if args.audio_source is None else 0.0,
-    "state_boundary": "hold-tap" if args.audio_source is None else "audio",
+    "margin": 0.0 if args.uses_audio_window else args.margin,
+    "state_boundary": "audio" if args.uses_audio_window else "hold-tap",
     "duration": window[1] - window[0],
     "kept": (window[1] - window[0]) / covered,
     "git_sha": git_sha(),
@@ -422,17 +433,23 @@ def main(args: Args) -> None:
       fingers[slot] = finger_pair(estimate, slot)
       grippers[slot] = gripper_state(estimate, slot)
   lap("gripper states")
-  if args.audio_source is not None:
-    if len(slots) != 1:
-      raise SystemExit("音频标记模式需要单机 X3 录像")
-    with Recording(args.base) as base:
-      capture = base.row(schema.camera(slots[0]))
-    if _one(capture.get("source", [""])) != args.audio_source.name:
-      raise SystemExit(f"音频原片与 base 的来源不匹配：{args.audio_source}")
+  if args.trial_manifest is not None:
+    if args.audio_source is not None:
+      raise SystemExit("请选择 trial-manifest 或 audio-source 中的一种")
+    manifest = json.loads(args.trial_manifest.read_text())
+    if (
+      manifest.get("status") != "ready"
+      or manifest.get("session_id") != session.session_id
+    ):
+      raise SystemExit("试次清单状态或会话 ID 与 base 不匹配")
+    start, end = map(float, manifest["task_window_s"])
+    if not np.isfinite([start, end]).all() or not 0 <= start < end:
+      raise SystemExit("试次清单的任务时间窗无效")
+    boundaries = (start, end)
+    print(f"试次 {manifest['trial']} 音频窗口 {start:.3f} .. {end:.3f} s")
+  elif args.audio_source is not None:
     with refusing():
-      start, end = video_marker_window(args.audio_source)
-    shift = float(_one(capture["clock_shift"]))
-    boundaries = (start + shift, end + shift)
+      boundaries = session.audio_marker_window(args.audio_source)
     print(
       f"音频标记 {args.audio_source.name}: {boundaries[0]:.3f} .. {boundaries[1]:.3f} s"
     )
@@ -482,7 +499,13 @@ def main(args: Args) -> None:
   )
   account = layer_account(args, estimate, digest, session, layer, window, covered)
 
-  if args.audio_source is not None:
+  if args.trial_manifest is not None:
+    account.update(
+      trial_manifest=str(args.trial_manifest),
+      marker_start_s=boundaries[0],
+      marker_end_s=boundaries[1],
+    )
+  elif args.audio_source is not None:
     account.update(
       audio_source=args.audio_source.name,
       marker_start_s=boundaries[0],
@@ -496,7 +519,10 @@ def main(args: Args) -> None:
   lo = max(int(rows[0]) for rows, _ in states.values())
   hi = min(int(rows[-1]) for rows, _ in states.values())
   kept = frames_on_rows(times, frames, fps, args.f_row, lo, hi)
-  if args.audio_source is None:
+  if args.trial_manifest is not None:
+    for slot, picked in frames.items():
+      kept &= (times[slot][picked] >= window[0]) & (times[slot][picked] <= window[1])
+  elif args.audio_source is None:
     # Frame labels and capture rows are rounded. Check the actual capture clock too.
     for slot, picked in frames.items():
       kept &= times[slot][picked] <= boundaries[1]

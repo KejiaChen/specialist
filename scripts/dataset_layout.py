@@ -24,6 +24,16 @@ class DatasetLayout:
     )
     self.processed = root / "processed"
 
+  def reconstruction_folders(self, trial, ids, size):
+    # A rebuild is published into a fresh version so older run manifests stay valid.
+    roots = [
+      *sorted(self.processed.glob("rebuild_[0-9]*"), reverse=True),
+      self.processed,
+      self.processed / f"anchors_{ids}_{size}",
+      *sorted(self.processed.glob("anchors_*")),
+    ]
+    return [self.trials_in(root) / trial for root in dict.fromkeys(roots)]
+
   def trials_in(self, processed_root: Path) -> Path:
     return processed_root / self.mode if self.legacy else processed_root
 

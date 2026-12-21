@@ -3,6 +3,7 @@
 import argparse
 import csv
 import fcntl
+import json
 import math
 import os
 import re
@@ -10,17 +11,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
 from checked_single_base import checked_base
 from dataset_layout import DatasetLayout
 from match_estimate import matches_anchors, recording
-from reconstruction_reports import publish_reports, read_table
+from process_workbench.image_config import CURRENT, FORMATS, STATE_HZ
+from reconstruction_reports import publish_reports, read_table, require_speed_pairs
 from specialist_dataset import schema
 from specialist_dataset.trim import TRIM_CONFIG
 
 SCRIPTS = Path(__file__).resolve().parent
+# Keep legacy onset-trimmed layers readable by their existing reports.
+AUDIO_STATE_DIR = "audio_state_end"
 
 
 def args_from_cli():
@@ -39,7 +44,9 @@ def args_from_cli():
   )
   parser.add_argument("--anchor-size", required=True, help="锚点内方形边长，单位米")
   parser.add_argument(
-    "--calibration", metavar="NNN", help="开启 Vicon 评估，仅用该试次拟合杆臂"
+    "--calibration",
+    metavar="NNN|auto",
+    help="使用指定试次标定，auto 按编号尝试合格候选",
   )
   parser.add_argument(
     "--overwrite-state",
@@ -48,6 +55,12 @@ def args_from_cli():
   )
   parser.add_argument(
     "--pairing-dir", type=Path, help="配对结果，默认为数据集/single/pairing"
+  )
+  mode = parser.add_mutually_exclusive_group()
+  mode.add_argument(
+    "--x3-only",
+    action="store_true",
+    help="处理指定的 X3 原片并生成 state；配合音频边界时同时导出 DECO 逐帧 TCP 数据集",
   )
   parser.add_argument(
     "--output-dir", type=Path, help="运行记录父目录，默认为数据集/single/reconstruction"
@@ -58,7 +71,38 @@ def args_from_cli():
     default="hold-tap",
     help="训练窗口的起止标记，默认 hold-tap，audio 使用 X3 双音",
   )
+  mode.add_argument(
+    "--reconstruction-only", action="store_true", help="只生成 X3 轨迹与 state"
+  )
+  parser.add_argument(
+    "--reconstruction-run", type=Path, help="使用指定运行的重建清单进行 Vicon 评分"
+  )
+  mode.add_argument(
+    "--list-existing", action="store_true", help="列出可复用轨迹的试次号后退出"
+  )
+  parser.add_argument(
+    "--regenerate",
+    nargs="+",
+    default=[],
+    metavar="NNN",
+    help="重新生成指定试次的已有轨迹，其余试次默认复用",
+  )
+  mode.add_argument("--view", action="store_true", help="回放指定试次的现有 X3 重建")
   args = parser.parse_args()
+  if args.view and (
+    len(args.trials or []) != 1 or args.calibration or args.pairing_dir
+  ):
+    parser.error("--view 需要单条试次")
+  if args.reconstruction_run and (not args.calibration or args.overwrite_state):
+    parser.error("--reconstruction-run 需要 --calibration，并使用已有 state")
+  if (args.x3_only or args.reconstruction_only or args.list_existing) and (
+    not args.trials or args.calibration or args.pairing_dir
+  ):
+    parser.error("单独重建需要 --trials，且不能与 --calibration 或 --pairing-dir 同用")
+  if args.regenerate and (
+    not args.reconstruction_only or set(args.regenerate) - set(args.trials or [])
+  ):
+    parser.error("--regenerate 的试次须包含在本次 --reconstruction-only 的 --trials 中")
   ids = args.anchor_ids.split(",")
   if any(not re.fullmatch(r"0|[1-9][0-9]*", tag) for tag in ids) or len(
     set(ids)
@@ -98,9 +142,22 @@ def paired_inputs(pairing, args, run):
     trials = sorted(args.trials or ledger)
     if not trials or set(trials) - ledger.keys():
       raise ValueError("所选试次必须在 pairing/summary.csv 中有记录")
-    if args.calibration and args.calibration not in trials:
+    if (
+      args.calibration and args.calibration != "auto" and args.calibration not in trials
+    ):
       raise ValueError("--calibration 必须是所选试次之一")
-    if args.calibration and ledger[args.calibration]["status"] == "pass":
+    if args.calibration:
+      require_speed_pairs(ledger, trials)
+    if args.calibration and args.state_boundary == "audio":
+      stale = [n for n in trials if ledger[n].get("pairing_window") != "audio"]
+      if stale:
+        raise ValueError(
+          "音频评分前请用 pair_x3_vicon.sh --state-boundary audio 重新配对试次："
+          + " ".join(stale)
+        )
+    if args.calibration == "auto" or (
+      args.calibration and ledger[args.calibration]["status"] == "pass"
+    ):
       directory = run / "paired_mocap"
       directory.mkdir()
       for n in trials:
@@ -110,6 +167,8 @@ def paired_inputs(pairing, args, run):
         session = row["session_id"]
         if not session or Path(session).name != session:
           raise ValueError(f"{n} 配对记录中的会话 ID 无效")
+        if row.get("storage") == "offset":
+          continue  # The original Tracker CSV is verified and aligned below.
         source = pairing / "paired_mocap" / f"{session}.rrd"
         dest = directory / f"{n}.rrd"
         if not source.is_file() or not source.stat().st_size:
@@ -135,15 +194,15 @@ def run_logged(command, logs, env):
   return result
 
 
-def state_result(estimate, boundary="hold-tap"):
+def state_result(estimate, boundary="hold-tap", *, scale=CURRENT.scale):
   folder = estimate.parent.parent
   datasets = (
-    (folder / "audio_state",)
+    (folder / AUDIO_STATE_DIR,)
     if boundary == "audio"
     else (folder, folder.with_name(folder.name + TRIM_CONFIG.output_suffix))
   )
   for dataset in datasets:
-    path = dataset / schema.state_layer(8, 100) / estimate.name
+    path = dataset / schema.state_layer(scale, STATE_HZ) / estimate.name
     if path.is_file():
       reader = recording(path, estimate.stem)
       # The batch is single-camera. Read the actual first/last training pose rows
@@ -181,7 +240,7 @@ def prepare_state(raw, estimate, reused, log, boundary="hold-tap", overwrite=Fal
         raise ValueError(f"重建已保存，未生成 state。见 {folder / 'reports/state.log'}")
     report = folder / "reports/state.log"
     report.parent.mkdir(exist_ok=True)
-    destination = folder / "audio_state" if boundary == "audio" else folder
+    destination = folder / AUDIO_STATE_DIR if boundary == "audio" else folder
     command = [
       sys.executable,
       "-u",
@@ -214,22 +273,16 @@ def prepare_state(raw, estimate, reused, log, boundary="hold-tap", overwrite=Fal
     os.close(fd)
 
 
-def reconstruct(ds, layout, n, args, log):
+def raw_folder(layout, n):
   folders = list(layout.raw.glob(f"trial_[0-9][0-9][0-9][0-9][0-9][0-9]_{n}"))
   if len(folders) != 1:
     raise ValueError(f"{n} 应对应一个原片目录，找到 {len(folders)} 个")
-  raw = folders[0]
-  processed = layout.processed
-  primary = layout.trials_in(processed) / raw.name
-  variant_root = processed / f"anchors_{args.anchor_ids}_{args.anchor_size}"
-  variant = layout.trials_in(variant_root) / raw.name
-  # A complete reconstruction is reusable only with the same raw capture and anchors.
-  for folder in dict.fromkeys(
-    [
-      primary,
-      variant,
-      *(layout.trials_in(p) / raw.name for p in sorted(processed.glob("anchors_*"))),
-    ]
+  return folders[0]
+
+
+def existing_estimate(layout, raw, args, *, verify_digests=True):
+  for folder in layout.reconstruction_folders(
+    raw.name, args.anchor_ids, args.anchor_size
   ):
     if not (folder / "estimate").is_dir():
       continue
@@ -238,7 +291,10 @@ def reconstruct(ds, layout, n, args, log):
       raise ValueError(f"{raw} 应有唯一主镜头")
     front = fronts[0]
     base = checked_base(
-      folder, front, front.with_name(front.name.replace("_00_", "_10_", 1))
+      folder,
+      front,
+      front.with_name(front.name.replace("_00_", "_10_", 1)),
+      verify_digests=verify_digests,
     )
     estimate = folder / "estimate" / base.name
     reader = recording(estimate, base.stem)
@@ -250,10 +306,24 @@ def reconstruct(ds, layout, n, args, log):
       p.is_file() and p.stat().st_size for p in required + assets
     ):
       raise ValueError(f"已有重建不完整：{folder}")
-    print(f"复用 {estimate}", file=log)
-    return "reused", estimate, raw
+    return estimate
+  return None
 
-  root = variant_root if (primary / "estimate").exists() else processed
+
+def reconstruct(ds, layout, n, args, log):
+  raw = raw_folder(layout, n)
+  estimate = existing_estimate(layout, raw, args)
+  primary = layout.trials_in(layout.processed) / raw.name
+  if estimate:
+    if n not in args.regenerate:
+      print(f"复用 {estimate}", file=log)
+      return "reused", estimate, raw
+    root = args.rebuild_root
+    print(f"重新生成 {n}，原轨迹保存在 {estimate}", file=log)
+  elif (primary / "estimate").exists():
+    root = layout.processed / f"anchors_{args.anchor_ids}_{args.anchor_size}"
+  else:
+    root = layout.processed
   command = [
     str(SCRIPTS / "process_one_trial.sh"),
     ds.name,
@@ -276,10 +346,103 @@ def reconstruct(ds, layout, n, args, log):
   return "built", estimate, raw
 
 
+def load_build(run, ds, args, trials):
+  params = dict(
+    line.split("=", 1) for line in (run / "parameters.txt").read_text().splitlines()
+  )
+  expected = dict(
+    dataset=str(ds),
+    anchor_ids=args.anchor_ids,
+    anchor_size_m=args.anchor_size,
+    state_boundary=args.state_boundary,
+  )
+  if any(params.get(k) != value for k, value in expected.items()):
+    raise ValueError(f"重建清单与本次数据集、锚点或窗口设置不一致：{run}")
+  _, rows = read_table(run / "reconstruction.csv")
+  if set(trials) - rows.keys():
+    raise ValueError(f"重建清单缺少本次试次：{run}")
+  return rows
+
+
+def trial_reconstruction(ds, layout, n, args, log):
+  try:
+    status, estimate, raw = reconstruct(ds, layout, n, args, log)
+  except (
+    OSError,
+    RuntimeError,
+    ValueError,
+    SystemExit,
+    subprocess.CalledProcessError,
+  ) as exc:
+    print(exc, file=log)
+    return "reconstruction_error", None, "skipped", None, ("", "")
+  log.flush()
+  try:
+    state_status, state, window = prepare_state(
+      raw, estimate, status == "reused", log, args.state_boundary, args.overwrite_state
+    )
+    return status, estimate, state_status, state, window
+  except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+    print(exc, file=log)
+    return status, estimate, "state_error", None, ("", "")
+
+
+def saved_reconstruction(entry, boundary, log):
+  estimate = Path(entry["estimate"]) if entry["estimate"] else None
+  if not estimate or not estimate.is_file():
+    return "reconstruction_error", None, "skipped", None, ("", "")
+  state = Path(entry["state_rrd"]) if entry["state_rrd"] else None
+  if not state or not state.is_file():
+    return entry["reconstruction"], estimate, "state_error", None, ("", "")
+  try:
+    window = tuple(float(entry[k]) for k in ("state_start_s", "state_end_s"))
+    # A saved review must follow its original layer even after a newer export.
+    layers = {schema.state_layer(f.scale, STATE_HZ): f.scale for f in FORMATS}
+    if state.parent.name not in layers:
+      raise ValueError(f"未知 state 配置：{state}")
+    current = state_result(estimate, boundary, scale=layers[state.parent.name])
+    if not current or current != (state, window):
+      raise ValueError(f"{entry['trial']} 的 state 或时间窗与重建清单不一致")
+  except (OSError, ValueError, RuntimeError) as exc:
+    print(exc, file=log)
+    return entry["reconstruction"], estimate, "state_error", None, ("", "")
+  return entry["reconstruction"], estimate, entry["state_status"], state, window
+
+
 def batch(args):
   ds = args.dataset.resolve(strict=True)
   layout = DatasetLayout(ds, "single")
-  pairing = (args.pairing_dir or layout.pairing).resolve(strict=True)
+  if args.view:
+    n = args.trials[0]
+    estimate = existing_estimate(
+      layout, raw_folder(layout, n), args, verify_digests=False
+    )
+    if not estimate:
+      raise ValueError(f"{n} 尚无符合当前锚点配置的 X3 重建")
+    env = dict(
+      os.environ,
+      SPECIALIST_DATASET=str(estimate.parent.parent),
+      SPECIALIST_SESSION=estimate.stem,
+    )
+    env.pop("SPECIALIST_ASSET", None)
+    return subprocess.run(
+      ["bash", SCRIPTS / "view-reconstruction.sh"], env=env
+    ).returncode
+  if args.list_existing:
+    existing = []
+    for n in sorted(args.trials):
+      raw = raw_folder(layout, n)
+      if existing_estimate(layout, raw, args, verify_digests=False):
+        existing.append(n)
+    print(json.dumps(existing))
+    return 0
+  if args.regenerate:
+    args.rebuild_root = layout.processed / f"rebuild_{time.time_ns()}"
+  pairing = (
+    None
+    if (args.x3_only or args.reconstruction_only)
+    else (args.pairing_dir or layout.pairing).resolve(strict=True)
+  )
   parent = (args.output_dir or layout.reconstruction).resolve()
   parent.mkdir(parents=True, exist_ok=True)
   run = Path(
@@ -287,7 +450,15 @@ def batch(args):
   )
   print(f"运行目录 {run}", flush=True)
   (run / "logs").mkdir()
-  rows = paired_inputs(pairing, args, run)
+  if pairing is None:
+    rows = {trial: {"status": "not_requested"} for trial in sorted(args.trials)}
+  else:
+    rows = paired_inputs(pairing, args, run)
+  build = (
+    load_build(args.reconstruction_run, ds, args, rows)
+    if args.reconstruction_run
+    else None
+  )
   calibration = args.calibration
   excluded = set()
   exclusions_file = parent / "exclusions.csv"
@@ -302,7 +473,9 @@ def batch(args):
       raise ValueError(
         f"指定标定试次 {calibration} 在 {exclusions_file} 中标为 excluded"
       )
-  if calibration and rows[calibration]["status"] != "pass":
+  if calibration and calibration != "auto" and rows[calibration]["status"] != "pass":
+    if build is not None:
+      raise ValueError(f"标定试次 {calibration} 未通过时间配对")
     print(
       f"指定标定试次 {calibration} 的配对状态为 {rows[calibration]['status']}，"
       "本批仅重建，跳过杆臂拟合和验证。",
@@ -310,9 +483,11 @@ def batch(args):
     )
     calibration = None
   (run / "parameters.txt").write_text(
-    f"dataset={ds}\npairing={pairing}\ntrials={' '.join(rows)}\nanchor_ids={args.anchor_ids}\n"
+    f"dataset={ds}\npairing={pairing or ''}\ntrials={' '.join(rows)}\nanchor_ids={args.anchor_ids}\n"
     f"anchor_size_m={args.anchor_size}\nrequested_calibration={args.calibration or ''}\n"
     f"calibration={calibration or ''}\nstate_boundary={args.state_boundary}\n"
+    f"reconstruction_run={args.reconstruction_run or ''}\n"
+    f"regenerate={' '.join(args.regenerate)}\n"
     f"overwrite_state={args.overwrite_state}\nexcluded={' '.join(sorted(excluded))}\n"
   )
   layers, sync, records, windows = {}, {}, [], {}
@@ -333,44 +508,18 @@ def batch(args):
       )
     )
     for n, row in rows.items():
-      estimate = state = None
-      state_status = "skipped"
-      window = ("", "")
       print(f"处理 {n}", flush=True)
       with (run / "logs" / f"{n}_reconstruction.log").open("a") as log:
-        try:
-          status, estimate, raw = reconstruct(ds, layout, n, args, log)
-        except (
-          OSError,
-          RuntimeError,
-          ValueError,
-          SystemExit,
-          subprocess.CalledProcessError,
-        ) as exc:
-          status = "reconstruction_error"
-          print(exc, file=log)
-          errors = True
-        if estimate is not None:
-          log.flush()
-          try:
-            state_status, state, window = prepare_state(
-              raw,
-              estimate,
-              status == "reused",
-              log,
-              args.state_boundary,
-              args.overwrite_state,
-            )
-            windows[n] = window
-          except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            subprocess.CalledProcessError,
-          ) as exc:
-            state_status = "state_error"
-            print(exc, file=log)
-            errors = True
+        if build is None:
+          result = trial_reconstruction(ds, layout, n, args, log)
+        else:
+          result = saved_reconstruction(build[n], args.state_boundary, log)
+          print(f"使用重建清单 {args.reconstruction_run}", file=log)
+      status, estimate, state_status, state, window = result
+      if state:
+        windows[n] = window
+      else:
+        errors = True
       writer.writerow(
         (
           n,
@@ -384,13 +533,20 @@ def batch(args):
         )
       )
       f.flush()
-      print(f"{n} {status}, state {state_status}", flush=True)
+      if build is not None and estimate and state:
+        print(f"{n} 读取已有轨迹与 state", flush=True)
+      else:
+        print(f"{n} {status}, state {state_status}", flush=True)
       if not calibration:
         continue
       if n in excluded:
         records.append(dict(trial=n, status="excluded"))
         continue
       sync[n] = dict(sync=row["signal"], offset_s=row["offset_s"], corr=row["corr"])
+      if row.get("start_onset_s"):
+        sync[n].update(
+          start_onset_s=row["start_onset_s"], audio_offset_s=row["audio_offset_s"]
+        )
       if estimate is None:
         reason = status
       elif row["status"] != "pass":
@@ -402,10 +558,14 @@ def batch(args):
         try:
           if estimate.stem != row["session_id"]:
             raise ValueError("配对会话与重建会话不符")
+          if row.get("storage") == "offset":
+            from vicon_tracks import materialize
+
+            materialize(row, layout.vicon, estimate, mocap)
           recording(mocap, estimate.stem)
           layers[n] = estimate, mocap
           continue
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
           reason = "mocap_error"
           print(f"{n} {exc}", file=sys.stderr)
           errors = True
@@ -436,6 +596,16 @@ def batch(args):
     errors |= any(r["status"] == "score_error" for r in records)
   publish_reports(run, parent)
   print(f"最新重建清单 {parent / 'reconstruction.csv'}", flush=True)
+  if args.x3_only and args.state_boundary == "audio":
+    exporter = SCRIPTS.parents[1] / "DECO/scripts/export_x3_ee_relative.py"
+    destination = ds / "single/alignment/deco_x3_audio" / run.name
+    task = re.sub(r"_[0-9]{6}$", "", ds.name)
+    result = run_logged(
+      [sys.executable, "-u", exporter, run / "reconstruction.csv", destination, task],
+      [run / "logs/tcp_frames.log"],
+      os.environ,
+    )
+    errors |= result.returncode != 0
   return int(errors)
 
 
