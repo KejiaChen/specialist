@@ -89,6 +89,7 @@ def main(args: Args) -> None:
       session=session,
       slot=slot,
       frontend=args.frontend,
+      input_resolution=args.input_resolution,
       anchor=args.anchor,
       gripper=args.gripper,
       joints=joints,
@@ -190,8 +191,8 @@ def main(args: Args) -> None:
   blueprints_dir.mkdir(parents=True, exist_ok=True)
   rbl = blueprints_dir / "specialist.rbl"
   # Cropped datasets can share the existing blueprint inode.
-  with tempfile.TemporaryDirectory(dir=blueprints_dir) as stage:
-    pending = Path(stage) / rbl.name
+  with tempfile.TemporaryDirectory(dir=blueprints_dir) as blueprint_stage:
+    pending = Path(blueprint_stage) / rbl.name
     blueprint_for_slots(
       [c.slot for c in estimate.cameras],
       anchor_tag_ids=sorted(estimate.world_T_anchor),

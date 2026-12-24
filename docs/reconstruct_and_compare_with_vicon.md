@@ -6,6 +6,8 @@
 
 先完成时间配对，使所选试次都在配对目录的 `summary.csv` 中有记录。配对状态决定试次能否参与 Vicon 评估，所有选中的试次都会尝试重建。单机原片放在任务目录的 `single/raw/x3/trial_YYMMDD_NNN/`。[时间对齐指南](temporal_pairing_with_vicon.md)
 
+新配对记录在评分准备时校验归档 Vicon CSV 的 SHA-256，按原始精度的偏移量生成 `run_*/paired_mocap/<试次>.rrd`。文件缺失或内容改变时记为 `mocap_error`，请检查归档并重新配对。旧版配对记录继续复用已有 RRD。标定和验证在同一个 Python 进程依次执行，保留每条试次的日志、尺度检查和逐帧结果。
+
 从项目根目录运行，替换尖括号中的任务名、试次号和现场锚点参数。
 
 ```bash
@@ -23,7 +25,7 @@ bash scripts/reconstruct_and_calibrate.sh \
   --calibration 001
 ```
 
-录制时使用双音标记的试次，在同一条命令中加上 `--state-boundary audio`。程序读取单机 `_00_` 原片，在第二声 1000 Hz 结束时开始，在 1600 Hz → 1200 Hz 的第一声响起时结束。支持 0.55 秒和 0.95 秒两个版本。每条试次需要一组顺序正确的开始音和结束音。缺失、重复或顺序错误时，该试次记为 `state_error`，候选时间可在日志中查看。
+录制时使用双音标记的试次，在配对、重建和标定命令中都加上 `--state-boundary audio`。程序从单机 `_00_` 原片检测起止音。Vicon 时间配对和训练数据都从第二声 1000 Hz 播完时开始。配对只使用结束音第一声（1600 Hz）响起前的运动，训练数据保留到结束音第二声（1200 Hz）播完。支持 0.55 秒和 0.95 秒两个版本。每条试次需要一组顺序正确的开始音和结束音。缺失、重复或顺序错误时，该试次记为 `state_error`，候选时间可在日志中查看。
 
 现场播放用的 0.95 秒 WAV 文件在 [开始音](../assets/audio/x3-start-1000hz-950ms.wav) 和 [结束音](../assets/audio/x3-end-1600-1200hz-950ms.wav)。只检查某段原片里的标记时，可在项目根目录运行：
 
@@ -31,7 +33,7 @@ bash scripts/reconstruct_and_calibrate.sh \
 .venv/bin/python scripts/detect_x3_markers.py '<原片目录>/VID_..._00_196.insv'
 ```
 
-音频模式直接取标记窗口与各训练数据流的共同覆盖区间，使用原视频时间轴。对应的 state 保存在试次目录下的 `audio_state/state_s8_r100/`。切换模式可复用同一条轨迹，重跑时按所选模式复用 state。Vicon 标定和验证使用该模式实际写出的训练时间窗。
+音频模式直接取标记窗口与各训练数据流的共同覆盖区间，使用原视频时间轴。对应的 state 保存在试次目录下的 `audio_state_end/state_s8_r100/`。旧版 `audio_state/` 保留供历史导出复查。切换模式可复用同一条轨迹，重跑时按所选模式复用 state。Vicon 标定和验证使用该模式实际写出的训练时间窗。
 
 ## 参数
 

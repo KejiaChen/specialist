@@ -2,6 +2,8 @@
 
 在能访问外置盘和 NVIDIA GPU 的 Linux 宿主机上使用。桌面回放还需要图形会话。
 
+同事可双击桌面的「Specialist 数据处理」完成单机 X3 与 Vicon 离线归档、配对和评分。[工作台使用说明](processing_workbench.md)
+
 ## 使用环境
 
 从终端进入 `specialist` 仓库，并确认 `uv`、`ffprobe` 和 GPU 可用。下文的命令都从这个目录执行。
@@ -63,7 +65,7 @@ pick_and_place_261125/
 │   │       ├── reports/                         # 重建及 state 运行日志
 │   │       ├── state_s8_r100/                   # 成功生成的训练 state
 │   │       └── state_trim_reports/hold_trim.json # 旧版试次可能留有此清单
-│   ├── pairing/                    # 最新 summary.csv、motive_csv、paired_mocap
+│   ├── pairing/                    # 时间映射和匹配质量 summary.csv
 │   └── reconstruction/
 │       ├── run_*/                  # 新运行直接写在这里，含本批明细
 │       ├── history/                # 手动归档的运行
@@ -79,7 +81,7 @@ pick_and_place_261125/
 
 - **采集归档**按模式和日期编号。每台 X3 的 `_00_` 和 `_10_` 文件放在同一目录。当前 Vicon 配对和批量标定脚本处理单机数据，`--dataset` 传任务根目录，如 `datasets/pick_and_place_261125`。[采集说明](data_collection.doc)
 - **单条产物**在 `<模式>/processed/<trial>/`，训练 state 在该试次的 `state_s8_r100/<会话>.rrd`。更换锚点后的备用结果在 `single/processed/anchors_<配置>/<trial>/`。
-- **存储复用**：配对从 `processed/` 读取完整的 `base`，角速度匹配失败时查找已有 `estimate`。批量重建复用相同配置的轨迹和 state，标定读取轨迹和 state 时间窗。备用锚点的完整 base 和标定运行的 Vicon 输入优先使用硬链接，同一文件在多个目录中可见但只占一份磁盘空间。裁剪回放时从完整重建临时生成视频及轨迹，沿用原始视频时间，退出查看器后清理。[回放命令](process_and_reconstruct.md#7-回放)重跑配对时，字节相同的 CSV 和 RRD 继续使用现有文件。
+- **存储复用**：配对从 `processed/` 读取完整的 `base`，使用同会话的 `estimate` 直接匹配线速度。批量重建复用相同配置的轨迹和 state，标定读取轨迹和 state 时间窗。备用锚点的完整 base 和旧版配对产生的 Vicon 轨迹优先使用硬链接，同一文件在多个目录中可见但只占一份磁盘空间。裁剪回放时从完整重建临时生成视频及轨迹，沿用原始视频时间，退出查看器后清理。[回放命令](process_and_reconstruct.md#7-回放)新配对在内存读取 Vicon CSV，精度比较时按已保存的时间映射生成对时轨迹。
 - **历史记录**在本批的 `single/pairing/history/`，原先的四个配对尝试目录按原名保留。迁移前的日志记录的是当时的路径；查看跨批次重建与评分总表用 `single/reconstruction/{reconstruction,summary}.csv`，单次结果看对应的 `run_*/`。
 - **旧数据集**如 `pass_pen_01` 仍可按原目录处理。新任务的单机原片进入 `single/raw/x3/`，早期放在 `single/raw/trial_…/` 的数据也可读取。若该目录不存在且试次直接位于模式目录下，则使用旧布局。
 
@@ -132,7 +134,7 @@ bash scripts/reconstruct_and_calibrate.sh --dataset 'datasets/<任务名>' --tri
 ```
 
 - `--dataset` 填含有 `single/` 的任务根目录。`--trials` 填三位试次号，可用空格列出多个，如 `048 052 073`，也可用 Bash 范围 `{048..100}`。重建时省略该参数会处理配对总表中的全部试次。
-- `--anchor-ids` 填逗号分隔的锚点 ID，首个为参考锚点。`--anchor-size` 填标签内方形边长，单位为米。重建时两项必填。配对时两项可选，仅在角速度匹配未通过、改用线速度时筛选已有轨迹。`--min-overlap-fraction` 控制配对所需的最低重叠比例，默认 `0.5`。
+- `--anchor-ids` 填逗号分隔的锚点 ID，首个为参考锚点。`--anchor-size` 填标签内方形边长，单位为米。重建时两项必填。配对时两项可选，用于筛选线速度配对所用的已有轨迹。`--min-overlap-fraction` 控制配对所需的最低重叠比例，默认 `0.75`。
 - 需要评估位置误差时，在第二条命令末尾加 `--calibration NNN`，用所选的一条试次拟合相机到 Vicon 刚体的杆臂。标定成功后，用同一杆臂验证其余配对通过且有可用轨迹和 state 的试次。
 
 配对状态见 `single/pairing/summary.csv`，匹配判据和重跑方法见[时间配对说明](temporal_pairing_with_vicon.md)。
@@ -151,3 +153,38 @@ bash scripts/pair_x3_vicon.sh --dataset "$ds" --trials {049..100} \
 bash scripts/reconstruct_and_calibrate.sh --dataset "$ds" --trials {049..100} \
   --anchor-ids 0,1,2 --anchor-size 0.100 --calibration 048
 ```
+
+## 单机 X3 连续采集控制台
+
+在有桌面、扬声器和项目虚拟环境的 Linux 电脑上启动。手动打开 X3 的 360° 录像，整场保持录制。窗口中的按钮和键盘脚踏板控制每条示教的双音与编号。每次新长录选择一个新的会话目录，同一次长录可重新打开原目录继续。原片、临时转换文件和导出结果都需要磁盘空间，建议选择数据盘。
+
+```bash
+cd ~/specialist-reconstruction/specialist
+.venv/bin/python scripts/record_workbench/x3_capture.py
+```
+
+1. 在目录选择器中新建或打开会话目录。也可通过 `--session <目录>` 指定；`--first-trial 048` 可设置新会话的起始编号。
+2. 将夹爪保持静止，让锚点可见。按 **F8 开始**，第二声 1000 Hz 结束后做动作。完成后按 **F9 结束**。两音播放期间按钮锁定，避免音频重叠。最后一条结束音播完后，在机身停止录像。
+3. 「作废当前段」会播放结束音并关闭当前段。「作废上一段」可在下一条录制中使用。选中表格中已作废的段，可以撤销作废。试次号一直保留。
+4. 脚踏板使用键盘 HID 模式，窗口须在前台。双踏板分别映射到 F8、F9。单踏板映射到 F8 时，用 `--start-key F8 --stop-key F8` 启动，每次独立踩踏切换一次。另可指定 Tk 键名，如 `space`、`Return`。长按的按键重复会被忽略。
+5. 点击「导入 X3 原片并裁剪」，选中本会话全部原名 `_00_` 文件。同目录须有对应的 `_10_`。系统复制原片至会话目录的 `originals/`，校验 SHA-256，扫描主镜头录音并将声音与按钮事件配对。每个有效试次按原视频时钟裁剪，重建窗口默认前后各留 2 秒，可通过 `--context` 调整。
+6. 打开 `current/trials.json` 查看本批全部判定。`ready` 试次在 `current/trial_NNN/` 下提供后镜头任务预览 `task.mp4`（640 × 640，静音）、完整分辨率双镜头与遥测的 `base/*.rrd`、带两组时间窗的 `trial.json`。视频保留解码所需的关键帧。`excluded` 和 `review` 不生成试次包。声音缺失、时序歧义、跨分卷的任务可从 `markers.json` 和归档原片复核。分卷内能够独立匹配的试次可正常导出。
+7. 每次导出生成一个独立的 `exports/run_*/`。更改作废状态或追加任务后，`current` 会失效，重新导出后再取数据。只从最新 `current` 的 `ready` 行进入后续处理。需要无界面重跑时，可运行：
+
+```bash
+.venv/bin/python scripts/record_workbench/x3_capture.py --session "$session_dir" \
+  --export "$session_dir"/originals/*_00_*.insv
+```
+
+要重建单条试次，可沿用现有的 `estimate.py`。以下在 Bash 中将 `session_dir` 设为刚完成的会话目录，并按现场填写锚点。随后以本条 `trial.json` 的声音窗口生成训练 state：
+
+```bash
+trial="$session_dir/current/trial_001"
+base=("$trial"/base/*.rrd)
+.venv/bin/python scripts/estimate.py --base "${base[0]}" \
+  --anchor.tag-ids 0 1 2 --anchor.tag-size 0.100 --output-dir "$trial"
+.venv/bin/python scripts/state.py --base "${base[0]}" \
+  --trial-manifest "$trial/trial.json" --output-dir "$trial"
+```
+
+**预留的 Vicon 接口。** 接收进程可从 [x3_session.py](../scripts/record_workbench/x3_session.py) 调用 `read_events(session_dir, after_seq)` 只读增量拉取事件，按 `session_id`、`seq` 保存进度。每条包含试次号、动作（start、end、discard_end、exclude、restore 或 audio_error）、主机启动 ID、单调时间和 UTC 纳秒时间。它们可用于定位候选时段。正式对时仍需 Vicon 源帧号或采样时间以及运动信号。当前输出的 `vicon_status` 为 `not_connected`。

@@ -88,6 +88,7 @@ class CameraArgs:
   joints: dict[str, RevoluteJoint]
   frontend: FrontendCfg
   gripper: GripperCfg
+  input_resolution: int | None = None
 
 
 @dataclass
@@ -105,10 +106,14 @@ class Args:
   frontend: FrontendCfg = field(default_factory=FrontendCfg)
   gripper: GripperCfg = field(default_factory=GripperCfg)
   solver: SolverCfg = field(default_factory=SolverCfg)
+  # Square side in pixels for both decoded lenses; None preserves native frames.
+  input_resolution: int | None = None
 
 
 def validate(args: Args) -> None:
   """Raise ``ValueError`` when the run configuration breaks an invariant."""
+  if args.input_resolution is not None and args.input_resolution <= 0:
+    raise ValueError("--input-resolution must be positive")
   if args.solver.max_iterations < 1:
     raise ValueError(
       f"--solver.max-iterations must be positive, got {args.solver.max_iterations}"

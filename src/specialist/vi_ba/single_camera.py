@@ -8,11 +8,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import cv2
 import gtsam
 import numpy as np
 import numpy.typing as npt
 from specialist_dataset import schema
-from specialist_dataset.frames import LensFrames
+from specialist_dataset.frames import LensFrames, LensVideo
 
 from specialist.record.session import (
   SessionRecording,
@@ -20,7 +21,7 @@ from specialist.record.session import (
   fps_from_times,
   nearest_samples,
 )
-from specialist.vi_ba.build import LensChannel
+from specialist.vi_ba.build import LensChannel, LensSetup
 from specialist.vi_ba.configs import CameraArgs
 from specialist.vi_ba.features import Frame, available_ram, detect_orb
 from specialist.vi_ba.finger_kinematics import FingerReproj, recover_gripper_tags
@@ -363,12 +364,58 @@ def finger_stride(keyframe_stride: int, fps: float) -> int:
   )
 
 
+class InputFrames(LensFrames):
+  """Resize decoded luma once per band, before any feature or tag detector."""
+
+  def __init__(
+    self, video: LensVideo, samples: npt.NDArray[np.int64], band: int, side: int | None
+  ) -> None:
+    super().__init__(video, samples, band)
+    self.side = side
+    self.native_width = 0
+
+  def _decode_band(self, first: int) -> list[np.ndarray]:
+    images = super()._decode_band(first)
+    h, w = images[0].shape[:2]
+    self.native_width = w
+    if self.side is None:
+      return images
+    if w != h or not 0 < self.side <= w:
+      raise ValueError(f"Invalid square reduction from {w}x{h} to {self.side}")
+    if w == self.side:
+      return images
+    return [
+      cv2.resize(im, (self.side, self.side), interpolation=cv2.INTER_AREA)
+      for im in images
+    ]
+
+  def setups(self, args: CameraArgs) -> tuple[LensSetup, ...]:
+    width = self[0].shape[1]
+    setups = args.session.lens_setups(args.slot, width)
+    if self.side is None or width == self.native_width:
+      return setups
+    # OpenCV maps integer pixel centers via (x + 0.5) * scale - 0.5.
+    shift = (width / self.native_width - 1) / 2
+    return tuple(
+      replace(
+        lens,
+        params=replace(
+          lens.params, cx=lens.params.cx + shift, cy=lens.params.cy + shift
+        ),
+      )
+      for lens in setups
+    )
+
+
 def discover_camera_tags(args: CameraArgs) -> GripperTags:
   """Identify the camera's gripper tags from a sparse rear-lens read before prep."""
   rear = args.session.lens_video(args.slot, "rear")
-  walk = LensFrames(rear, discovery_samples(rear.sync_samples), band=1)
+  walk = InputFrames(
+    rear, discovery_samples(rear.sync_samples), 1, args.input_resolution
+  )
+  print(f"[input] rear={walk[0].shape[1]} native={walk.native_width}")
   detections = detect_all_tags(walk)
-  _, rear_lens = args.session.lens_setups(args.slot, int(walk[0].shape[1]))
+  _, rear_lens = walk.setups(args)
   try:
     return discover_gripper_tags(
       detections,
@@ -405,7 +452,9 @@ def prepare_camera(args: CameraArgs, tags: GripperTags) -> PreparedCamera:
   rear_frame_times = rear_video.times[dense_samples]
 
   def rear_frames(begin: int, end: int) -> LensFrames:
-    return LensFrames(rear_video, dense_samples[begin:end], band=_REAR_BAND)
+    return InputFrames(
+      rear_video, dense_samples[begin:end], _REAR_BAND, args.input_resolution
+    )
 
   with ThreadPoolExecutor(max_workers=1) as rear_walk:
     rear_tags_future = rear_walk.submit(
@@ -418,9 +467,12 @@ def prepare_camera(args: CameraArgs, tags: GripperTags) -> PreparedCamera:
     )
     # Front: one walk serves the flow tracks, the tag detections and the ORB.
     lap("inputs loaded")
-    front_frames = LensFrames(front_video, front_samples, band=_PREP_BAND)
+    front_frames = InputFrames(
+      front_video, front_samples, _PREP_BAND, args.input_resolution
+    )
     decoded_width = int(front_frames[0].shape[1])
-    front_lens, rear_lens = session.lens_setups(args.slot, decoded_width)
+    print(f"[input] front={decoded_width} native={front_frames.native_width}")
+    front_lens, rear_lens = front_frames.setups(args)
     with _FrameJobs(len(front_frames), args.frontend.orb_n_features) as jobs:
       keypoints, flow_tracks = run_lens_frontend(
         front_frames,
@@ -433,6 +485,17 @@ def prepare_camera(args: CameraArgs, tags: GripperTags) -> PreparedCamera:
     lap("front lens walk")
   rear_tags_per_frame = rear_tags_future.result()
   front_tags, front_orb = jobs.tags, jobs.orb
+  fingers = set(tags.fingers)
+  rear_hits = sum(
+    any(d.tag_id in fingers | {tags.base} for d in frame)
+    for frame in rear_tags_per_frame
+  )
+  finger_hits = sum(
+    any(d.tag_id in fingers for d in frame) for frame in rear_tags_per_frame
+  )
+  print(
+    f"[detection] rear_hits={rear_hits} finger_hits={finger_hits} rear_total={len(rear_tags_per_frame)}"
+  )
   del front_frames, jobs
   rear_tags_per_kf = rear_tags_per_frame[::kf_stride]
   n_keyframes = min(len(front_tags), len(rear_tags_per_kf))
