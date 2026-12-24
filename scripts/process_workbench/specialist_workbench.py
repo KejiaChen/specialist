@@ -1,4 +1,4 @@
-"""Chinese desktop console for offline X3 + Vicon processing on the capture workstation."""
+"""Chinese desktop console for local online X3 imports and offline X3 + Vicon processing on the capture workstation."""
 
 import json
 import os
@@ -15,6 +15,8 @@ if not __package__:
   sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.process_workbench import workbench_jobs as jobs
+from scripts.process_workbench.online_archive import RAW
+from scripts.process_workbench.online_dialog import LocalImport, confirm_cleanup
 from scripts.process_workbench.training_export_dialog import ExportDialog
 from scripts.process_workbench.training_export_settings import mother_versions
 from scripts.process_workbench.workbench_archive import recorder_details
@@ -266,7 +268,9 @@ class Settings(tk.Toplevel):
       self.var["stem"].set(stems[0])
       self.recorder_info.configure(text=f"已识别　{day}　·　{stems[0]}")
     else:
-      self.recorder_info.configure(text=f"已识别　{day}　·　目录中有多组录制，请选择本批前缀")
+      self.recorder_info.configure(
+        text=f"已识别　{day}　·　目录中有多组录制，请选择本批前缀"
+      )
       self.stem.configure(values=stems)
       self.stem.grid()
       if previous in stems:
@@ -465,6 +469,7 @@ class Workbench:
     self.state = {}
     self.cfg = {}
     self.token = None
+    self.pending_archive = None
     body = ttk.Frame(root, padding=16)
     body.pack(fill="both", expand=True)
     head = ttk.Frame(body)
@@ -476,9 +481,15 @@ class Workbench:
     self.settings = ttk.Button(head, text="批次设置", command=self.edit)
     self.settings.pack(side="right")
     ttk.Button(head, text="打开已有批次…", command=self.open).pack(side="right", padx=5)
-    ttk.Button(head, text="新建批次…", command=self.new).pack(side="right")
+    ttk.Button(head, text="新建离线批次…", command=self.new).pack(side="right")
+    ttk.Button(
+      head, text="新建在线任务…", command=lambda: LocalImport(self, DATASETS)
+    ).pack(side="right", padx=5)
+    ttk.Button(
+      head, text="树莓派直传…", command=lambda: LocalImport(self, DATASETS, direct=True)
+    ).pack(side="right")
     self.params = ttk.Label(
-      body, text="选择一个任务数据集，或从 recorder 原始录制新建批次。"
+      body, text="选择已有任务，或从树莓派、本地回传目录、离线 X3 原片新建任务。"
     )
     self.params.pack(fill="x", pady=(8, 16))
     bar = ttk.Frame(body)
@@ -626,7 +637,10 @@ class Workbench:
 
   def edit(self):
     if self.ds:
-      Settings(self, self.ds, self.cfg)
+      if self.cfg.get("online"):
+        LocalImport(self, DATASETS, append=True, direct=bool(self.cfg.get("pi")))
+      else:
+        Settings(self, self.ds, self.cfg)
 
   def start(self, action):
     try:
@@ -641,7 +655,9 @@ class Workbench:
           return
         jobs.launch(self.ds, action, regenerate=selection, expected_config=cfg)
       else:
-        jobs.launch(self.ds, action)
+        run = jobs.launch(self.ds, action, expected_config=self.cfg)
+        if action == "archive" and self.cfg.get("online"):
+          self.pending_archive = str(run)
       self.refresh()
     except (OSError, ValueError) as exc:
       messagebox.showerror("启动任务", str(exc))
@@ -686,6 +702,8 @@ class Workbench:
       self.cfg = jobs.load(files[0], {}) if files else {}
       self.state = jobs.load(files[1], {}) if files else {}
       s = self.state
+      online = self.cfg.get("online")
+      self.settings.configure(text="追加在线批次…" if online else "批次设置")
       paired = not self.cfg.get("x3_only")
       if self.ds:
         mode = "X3 + Vicon" if paired else "仅 X3"
@@ -700,6 +718,10 @@ class Workbench:
             f"   ·   边长 {self.cfg['size']} m   ·   {self.cfg['boundary']}{calibration}    |    {self.ds}"
           )
         )
+      if online:
+        self.params.configure(
+          text=f"{'树莓派直传' if self.cfg.get('pi') else '本地在线'} · {self.cfg['date']} · {self.cfg['batch']}    |    {self.ds}"
+        )
       available = dict(
         export=bool(mothers),
         export_mother=bool(s.get("archived") and s.get("build")),
@@ -710,6 +732,8 @@ class Workbench:
         pair=paired and s.get("archived"),
         score=paired and s.get("pair_ready") and s.get("build"),
       )
+      if online:
+        available = {k: v and k in ("check", "archive") for k, v in available.items()}
       for k, b in self.buttons.items():
         b.configure(
           state="normal" if self.ds and not active and available[k] else "disabled"
@@ -721,10 +745,15 @@ class Workbench:
       self.score.configure(state="normal" if s.get("score") else "disabled")
       self.report.configure(state="normal" if s.get("report") else "disabled")
       msg = s.get("message") or ("请先检查输入，或运行全流程。" if self.ds else "")
+      if online and not s.get("message"):
+        msg = "请先检查输入。当前在线任务支持归档，重建与导出尚未开放。"
       if stopping:
         msg = "正在停止当前任务及子进程…"
       elif active:
-        msg = f"{s.get('phase', '启动')}  {s.get('current', '')}    已完成 {s.get('done', 0)} / {s.get('total', 0)}"
+        msg = f"{s.get('phase', '启动')}  {s.get('current', '')}"
+        if s.get("total"):
+          unit = " 条试次" if self.cfg.get("pi") else ""
+          msg += f"    已完成 {s.get('done', 0)} / {s['total']}{unit}"
       elif s.get("status") == "running":
         msg = "上次任务已中断，可重新运行该阶段。"
       if s.get("status") == "failed":
@@ -735,6 +764,15 @@ class Workbench:
       self.status.configure(text=msg)
       self.progress.configure(maximum=max(1, s.get("total", 0)), value=s.get("done", 0))
       self.render_table()
+      if (
+        not active
+        and online
+        and self.pending_archive
+        and self.pending_archive == s.get("job")
+      ):
+        self.pending_archive = None
+        if s.get("status") == "done" and s.get("cleanup_key"):
+          confirm_cleanup(self, s)
     if self.log_visible.get():
       self.show_log()
 
@@ -749,6 +787,13 @@ class Workbench:
       not pairs or any("audio_offset_s" in p for p in pairs.values())
     )
     self.table.heading("offset", text="起音偏移 / s" if audio else "会话偏移 / s")
+    online = self.cfg.get("online")
+    self.table.configure(
+      displaycolumns=("n", "camera", "archive", "frames", "export_excluded")
+      if online
+      else "#all"
+    )
+    self.table.heading("camera", text="原批次 / 片段" if online else "X3 主镜头")
     for row in s.get("rows", []):
       n = row["trial"]
       pair = pairs.get(n, {})
@@ -780,7 +825,7 @@ class Workbench:
         offset_display(pair, audio),
         show(pair.get("corr")),
         show(result.get("stage")),
-        show(result.get("full_frames")),
+        row["frames"] if online else show(result.get("full_frames")),
       ]
       values += [
         f"{float(result[k]):.2f}" if result.get(k) else "—"
@@ -816,7 +861,9 @@ class Workbench:
     )
     menu.add_command(
       label="查看重建",
-      state="normal" if len(selected) == 1 else "disabled",
+      state="normal"
+      if len(selected) == 1 and not self.cfg.get("online")
+      else "disabled",
       command=lambda: self.view_reconstruction(selected[0]),
     )
     try:
@@ -904,6 +951,13 @@ class Workbench:
     elif self.table.selection():
       n = self.table.selection()[0]
       if key == "raw":
+        if self.cfg.get("online"):
+          row = next(r for r in s["rows"] if r["trial"] == n)
+          base = (
+            self.ds / RAW if row["archived"] else Path(self.cfg["sources"][0]) / "raw"
+          )
+          open_path(base / row["batch"] / row["clip"])
+          return
         open_path(self.ds / f"single/raw/x3/trial_{self.cfg['date'][2:]}_{n}")
       elif key == "trial_log":
         if n in s.get("pair_runs", {}):

@@ -39,7 +39,16 @@ from scripts.utils.json_files import write_json
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = SCRIPTS.parent
 PYTHON = ROOT / ".venv/bin/python"
-ACTIONS = ("check", "archive", "reconstruct", "pair", "score", "all", "export")
+ACTIONS = (
+  "clean_online",
+  "check",
+  "archive",
+  "reconstruct",
+  "pair",
+  "score",
+  "all",
+  "export",
+)
 DEFAULT = dict(
   x3_only=False,
   recorder="",
@@ -89,6 +98,10 @@ def reconstruction_settings(cfg):
 
 
 def validate(cfg):
+  if cfg.get("online"):
+    from scripts.process_workbench.online_archive import validate_config
+
+    validate_config(cfg)
   if not cfg.get("x3_only"):
     if not cfg["recorder"] or not cfg["stem"] or Path(cfg["stem"]).name != cfg["stem"]:
       raise ValueError("缺少 Vicon 任务或录制前缀，请重新选择包含录制 CSV 的任务目录")
@@ -156,7 +169,25 @@ def save_settings(ds, cfg):
     work = location(ds)
     old = load(work / "config.json", {})
     state = load(work / "state.json", {})
-    if old.get("x3_only", False) != cfg.get("x3_only", False) or any(
+    if old and bool(old.get("online")) != bool(cfg.get("online")):
+      raise ValueError("在线与离线任务不能混合追加")
+    if cfg.get("online"):
+      from scripts.process_workbench.online_archive import batch_date, ledger
+
+      if (ds / "single/raw/x3").exists() or (ds / "single/raw/vicon").exists():
+        raise ValueError("不能将离线任务改为在线任务")
+      if (old and old["date"] != cfg["date"]) or (
+        not cfg.get("pi")
+        and batch_date(Path(cfg["sources"][0]), cfg["batch"]) != cfg["date"]
+      ):
+        raise ValueError("不同采集日请新建任务")
+      index = ledger(ds, cfg["date"])
+      state = dict(rows=index["rows"], archived=bool(index["rows"]))
+      if cfg.get("pi"):
+        state["pi_requested"] = True
+    elif (ds / "single/raw/online").exists():
+      raise ValueError("不能将在线任务改为离线任务")
+    elif old.get("x3_only", False) != cfg.get("x3_only", False) or any(
       old.get(k) != cfg[k] for k in INPUTS
     ):
       state = {"saved_build": state["saved_build"]} if state.get("saved_build") else {}
@@ -181,7 +212,15 @@ def save_settings(ds, cfg):
     write_json(work / "config.json", cfg)
 
 
-def launch(ds, action, *, regenerate=(), export_options=None, expected_config=None):
+def launch(
+  ds,
+  action,
+  *,
+  regenerate=(),
+  export_options=None,
+  expected_config=None,
+  confirmed_job=None,
+):
   if action not in ACTIONS:
     raise ValueError("未知任务")
   with lock(ds) as fd:
@@ -191,6 +230,25 @@ def launch(ds, action, *, regenerate=(), export_options=None, expected_config=No
       raise ValueError("请先保存批次设置")
     if expected_config is not None and cfg != expected_config:
       raise ValueError("批次设置已改变，请重新打开任务")
+    if cfg.get("online") and action not in ("check", "archive", "clean_online"):
+      raise ValueError("在线任务当前仅支持检查与归档")
+    if (
+      cfg.get("online")
+      and action == "archive"
+      and not load(work / "state.json", {}).get("prepared")
+    ):
+      raise ValueError("请先检查在线输入")
+    if action == "clean_online":
+      previous = load(work / "state.json", {})
+      if not (
+        cfg.get("online")
+        and confirmed_job
+        and previous.get("job") == confirmed_job
+        and previous.get("status") == "done"
+        and previous.get("action") == "archive"
+        and previous.get("cleanup_key")
+      ):
+        raise ValueError("没有可确认清理的在线归档，请重新核对")
     if action == "export":
       from scripts.process_workbench.training_export_settings import (
         validate as validate_export,
@@ -627,6 +685,12 @@ class Job:
     return message if passed else message + "，本批尚无独立验证精度"
 
   def execute(self, action):
+    if self.cfg.get("online"):
+      from scripts.process_workbench.online_archive import execute
+
+      return execute(self, action)
+    if action == "clean_online":
+      raise ValueError("禁止对离线任务执行在线清理")
     s = self.state
     if action == "export":
       options = load(self.run / "export_options.json")
