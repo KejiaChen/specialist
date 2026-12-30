@@ -1,0 +1,7 @@
+# Generation defaults. Select --trials 003 ... or --all on the command line.
+features: [depth, wrench, force_map, flow]
+version: v1
+fps: 120  # 120 = all valid tactile frames, 30 = unique matches from X3 Parquet
+depth_size: [128, 128]  # height, width for Depth and FineDepth, null = native
+image_size: [224, 128]  # height, width for Rectify and difference images, null = native
+# sensors: ["0013", "0014"]

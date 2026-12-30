@@ -14,7 +14,7 @@ from specialist_dataset import schema
 from specialist.loader.audio_sync import resolve_ffmpeg
 
 
-def normalize_h264(src: Path, dst: Path) -> Path:
+def normalize_h264(src: Path, dst: Path, *, frame_count: int | None = None) -> Path:
   """Remux ``src``'s video stream into a clean MP4 at ``dst`` (stream copy)."""
   cmd = [
     resolve_ffmpeg(),
@@ -29,6 +29,7 @@ def normalize_h264(src: Path, dst: Path) -> Path:
     "copy",
     "-bsf:v",
     "h264_metadata",
+    *(["-frames:v", str(frame_count)] if frame_count is not None else []),
     str(dst),
   ]
   result = subprocess.run(cmd, capture_output=True, text=True)

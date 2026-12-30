@@ -83,6 +83,17 @@ require_data_dir() {
 }
 
 setup_dir="$data_root/$setup"
+if [[ $mode == single && -f "$setup_dir/single/workbench/online.json" ]]; then
+  require_data_dir "$setup_dir"
+  online_date=$("$root/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1]))["date"])' "$setup_dir/single/workbench/online.json")
+  [[ $online_date == "20${trial:6:6}" ]] || die "试次日期与在线任务不一致"
+  online_args=(--dataset "$setup_dir" --trials "${trial: -3}" --anchor-ids "$anchor_ids" --anchor-size "$anchor_size")
+  "$root/.venv/bin/python" "$root/scripts/reconstruct_and_calibrate.py" --reconstruction-only "${online_args[@]}"
+  if $replay; then
+    exec "$root/.venv/bin/python" "$root/scripts/reconstruct_and_calibrate.py" --view "${online_args[@]}"
+  fi
+  exit 0
+fi
 layout=$("$root/.venv/bin/python" "$root/scripts/dataset_layout.py" "$setup_dir" "$mode")
 mapfile -t paths <<< "$layout"
 input="${paths[0]}/$trial"
@@ -268,7 +279,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 state_failed=false
 if $write_state; then
   state_layer=$("$root/.venv/bin/python" -c '
-from scripts.process_workbench.image_config import CURRENT, STATE_HZ
+from scripts.process_workbench.vision.image_config import CURRENT, STATE_HZ
 from specialist_dataset.schema import state_layer
 print(state_layer(CURRENT.scale, STATE_HZ))')
   if ! run_step '训练 state' state.log env TMPDIR="$scratch" uv run --no-sync \

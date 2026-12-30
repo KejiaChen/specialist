@@ -266,3 +266,86 @@ def test_failed_upgrade_retains_only_validated_states(tmp_path, monkeypatch):
   mixed = dict(rows, **{"002": dict(rows["002"], state_rrd=str(prepared["002"]))})
   assert ms.prepare_images(tmp_path, mixed, lambda *_: None) == prepared
   assert len(calls) == 4
+
+
+def test_online_portable_export_reselects_causal_frames(tmp_path):
+  """A legacy mother may point into the future. Keep its original audit records."""
+  import pyarrow as pa
+
+  root, out = tmp_path / "meta", tmp_path / "training"
+  info = frame_source(root, [4])
+  episodes = root / "config/episodes.jsonl"
+  episode = json.loads(episodes.read_text())
+  episodes.write_text(json.dumps(dict(episode, split="train")) + "\n")
+  config = root / "config/info.json"
+  source = json.loads(config.read_text())
+  source["online"] = dict(sensors=["0013", "0014"], match_policy="capture_nearest")
+  config.write_text(json.dumps(source))
+  clip = root / "sensors/000"
+  clip.mkdir(parents=True)
+  (clip / "window.json").write_text('{"start_ns": 100, "stop_ns": 130}')
+  (clip / "validity_pi_ns.json").write_text('{"tactile_center_add_ns": 2}')
+  (clip / "center_matches.csv").write_text("original nearest matches\n")
+  path, video = portable.paths(root, info, 0)
+  table = pq.read_table(path).append_column(
+    "exposure_center_pi_ns", pa.array([100, 109, 110, 129])
+  )
+  for sensor, offset in [("0013", 0), ("0014", 1)]:
+    folder = clip / f"tactile_{sensor}"
+    folder.mkdir()
+    (folder / "frames.csv").write_text(
+      "frame,pi_ns,error,bytes\n"
+      + "".join(
+        f"{i},{t + offset},{int(i == 3)},100\n"
+        for i, t in enumerate([90, 98, 108, 118, 128])
+      )
+    )
+    table = table.append_column(f"frame_{sensor}", pa.array([1, 2, 2, 4]))
+    table = table.append_column(
+      f"center_pi_ns_{sensor}", pa.array([100, 110, 110, 130])
+    )
+  pq.write_table(table, path)
+  subprocess.run(
+    [
+      sys.executable,
+      root / "tools/export.py",
+      "--preset",
+      "DECO · 逐帧 TCP",
+      "--output",
+      out,
+    ],
+    cwd=tmp_path,
+    env=dict(os.environ, PYTHONPATH=""),
+    check=True,
+  )
+  exported = json.loads((out / "meta/info.json").read_text())
+  assert exported["online"]["match_policy"] == "strict_causal"
+  assert exported["features"]["tactile_valid_0014"]["dtype"] == "bool"
+  target, target_video = portable.paths(out, exported, 0)
+  result = pq.read_table(target)
+  assert result["frame_0013"].to_pylist() == [1, 1, 2, 2]
+  assert result["center_pi_ns_0013"].to_pylist() == [100, 100, 110, 110]
+  assert result["frame_0014"].to_pylist() == [None, 1, 1, 2]
+  assert result["center_pi_ns_0014"].to_pylist() == [None, 101, 101, 111]
+  assert result["tactile_valid_0014"].to_pylist() == [False, True, True, True]
+  assert result["frame_index"].equals(table["frame_index"])
+  assert target_video.read_bytes() == video.read_bytes()
+  assert pq.read_table(path).equals(table)
+  assert (out / "sensors/000/center_matches.csv").read_text() == (
+    clip / "center_matches.csv"
+  ).read_text()
+  # Re-exporting a new causal snapshot is idempotent, including nullable fields.
+  assert portable.align_online_table(result, clip, exported["online"]).equals(result)
+
+
+@pytest.mark.parametrize(
+  "frames", ["0,10,0,1\n1,10,0,1", "0,10,0,1\n2,11,0,1", "0,10,1,1", "0,10,0,0"]
+)
+def test_causal_rejects_invalid_index_or_no_usable_frames(tmp_path, frames):
+  from scripts.process_workbench.tactile_alignment import causal_columns
+
+  folder = tmp_path / "tactile_0013"
+  folder.mkdir()
+  (folder / "frames.csv").write_text("frame,pi_ns,error,bytes\n" + frames)
+  with pytest.raises(ValueError, match="触觉"):
+    causal_columns(tmp_path, ["0013"], np.array([15]), dict(start_ns=0, stop_ns=20), 2)

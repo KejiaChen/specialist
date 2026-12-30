@@ -9,7 +9,11 @@ cd -- "$root"
 replay="$dataset"
 trim=false
 viewer_args=()
+# Forwarding to an existing Rerun window drops --asset and may leave the
+# previous recording selected. Give each replay its own viewer by default.
+port_args=(--port auto)
 for arg in "$@"; do
+  if [[ $arg == --port || $arg == --port=* ]]; then port_args=(); fi
   if [[ $arg == --trim ]]; then trim=true; else viewer_args+=("$arg"); fi
 done
 manifest="$dataset/state_trim_reports/hold_trim.json"
@@ -57,5 +61,5 @@ uv run --no-sync rerun \
   "$replay/base/$session.rrd" \
   "$replay/estimate/$session.rrd" \
   "$replay/viz/$session.rrd" \
-  --asset "$asset" \
+  "${port_args[@]}" --asset "$asset" \
   --video-decoder prefer_software "${viewer_args[@]}"

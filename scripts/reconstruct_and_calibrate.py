@@ -1,4 +1,4 @@
-"""Sequential X3 reconstruction and optional Vicon lever-arm evaluation."""
+"""X3 reconstruction and optional Vicon lever-arm evaluation."""
 
 import argparse
 import csv
@@ -18,7 +18,7 @@ from pathlib import Path
 from checked_single_base import checked_base
 from dataset_layout import DatasetLayout
 from match_estimate import matches_anchors, recording
-from process_workbench.image_config import CURRENT, FORMATS, STATE_HZ
+from process_workbench.vision.image_config import CURRENT, FORMATS, STATE_HZ
 from reconstruction_reports import publish_reports, read_table, require_speed_pairs
 from specialist_dataset import schema
 from specialist_dataset.trim import TRIM_CONFIG
@@ -31,7 +31,7 @@ AUDIO_STATE_DIR = "audio_state_end"
 def args_from_cli():
   parser = argparse.ArgumentParser(
     prog="reconstruct_and_calibrate.sh",
-    description="串行重建 X3、生成训练 state，可选在 state 窗口内标定并验证杆臂。",
+    description="重建 X3、生成训练 state，可选在 state 窗口内标定并验证杆臂。",
   )
   parser.add_argument(
     "--dataset", type=Path, required=True, help="含 single/ 的数据集目录"
@@ -411,6 +411,11 @@ def saved_reconstruction(entry, boundary, log):
 
 def batch(args):
   ds = args.dataset.resolve(strict=True)
+  if (ds / "single/workbench/online.json").is_file():
+    sys.path.insert(0, str(SCRIPTS.parent))
+    from scripts.process_workbench.reconstruction.pipeline import batch as online_batch
+
+    return online_batch(ds, args, state_result)
   layout = DatasetLayout(ds, "single")
   if args.view:
     n = args.trials[0]

@@ -676,3 +676,215 @@ def test_regeneration_preserves_old_estimate_and_prefers_new_version(
       reco, "run_logged", lambda *_args: pytest.fail("unexpected solver call")
     )
     assert reco.reconstruct(tmp_path, layout, "075", args, log) == ("reused", new, raw)
+
+
+def test_vicon_results_views_and_diagnostic_scope(batch, monkeypatch):
+  tk = pytest.importorskip("tkinter")
+  from scripts.process_workbench import specialist_workbench as ui
+
+  try:
+    root = tk.Tk()
+  except tk.TclError:
+    pytest.skip("Tk requires a display")
+  job, _ = batch
+  monkeypatch.setattr(ui, "PREFS", job.run / "prefs.json")
+  job.cfg.update(online=True, x3_only=True, batch="live_20261224_191534_435189")
+  ui.jobs.write_json(job.work / "config.json", job.cfg)
+  rows = [
+    dict(trial=n, x3_front=n, recording="", excluded=False, frames=100)
+    for n in ("001", "002", "003", "004")
+  ]
+  job.state.update(
+    rows=rows,
+    score=str(job.run),
+    action="score",
+    status="done",
+    result={
+      "001": dict(stage="candidate", status="pass", calibration_trial="001"),
+      "002": dict(stage="holdout", status="pass"),
+      "003": dict(stage="holdout", status="scale_rejected"),
+      "004": dict(status="review"),
+    },
+    pairs={"004": dict(status="review", reason="待复核")},
+    build_rows={"004": dict(reconstruction="reconstruction_error")},
+  )
+  job.save()
+  (job.run / "diagnostics.csv").write_text(
+    "trial,stage,status,scale,frames,rmse_mm,p50_mm,p90_mm,p99_mm\n"
+    "001,candidate,pass,1,80,3,3,4,5\n"
+    "002,holdout,pass,1,40,6,5,8,9\n"
+    "003,holdout,scale_rejected,1.07,40,10,9,12,13\n"
+  )
+  ui.jobs.write_json(
+    job.run / "metrics.json",
+    dict(
+      passed_holdouts=dict(
+        trials=1, frames=40, rmse_mm=6, p50_mm=5, p90_mm=8, p99_mm=9
+      ),
+      all_holdouts=dict(
+        trials=2, frames=80, rmse_mm=8.246, p50_mm=7, p90_mm=10, p99_mm=12
+      ),
+    ),
+  )
+  try:
+    app = ui.Workbench(root)
+    root.geometry("1024x650")
+    app.select(job.ds)
+    root.update_idletasks()
+    assert app.view.get() == ui.ACCURACY
+    assert app.table.xview() == (0, 1)
+    assert "标定 001" in app.status["text"]
+    assert app.metrics_values[1]["text"] == "6.00"
+    assert app.table.set("002", "evaluated") == "40"
+    assert app.table.set("003", "rmse") == "—"
+    assert app.table.set("004", "status") == "重建失败"
+    app.include_rejected.invoke()
+    assert app.metrics_values[1]["text"] == "8.25"
+    assert app.table.set("003", "rmse") == "10.00"
+    app.table.selection_set("002")
+    for name, key in [
+      (ui.PAIRING, "corr"),
+      (ui.OVERVIEW, "camera"),
+      (ui.ACCURACY, "rmse"),
+    ]:
+      app.tabs[name].invoke()
+      assert key in app.table["displaycolumns"]
+      assert app.table.selection() == ("002",)
+    job.state.pop("score")
+    job.state.pop("result")
+    job.save()
+    app.select(job.ds)
+    assert not app.diagnostics and not app.metrics
+    assert app.view.get() == ui.OVERVIEW
+    assert app.tabs[ui.ACCURACY].instate(["disabled"])
+  finally:
+    root.destroy()
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_x3_launch_keeps_archive_and_uses_confirmed_parameters(
+  batch, monkeypatch, online
+):
+  import os
+  from unittest.mock import Mock
+
+  from scripts.process_workbench import workbench_jobs as jobs
+
+  job, _ = batch
+  cfg = dict(job.cfg)
+  if online:
+    cfg.update(
+      online=True,
+      x3_only=True,
+      batch="live_20261213_130000_000001",
+      pi={"trial": False},
+      pi_count=2,
+      sources=[],
+    )
+  jobs.write_json(job.work / "config.json", cfg)
+  rows = [{"trial": "001"}, {"trial": "002"}]
+  job.state.update(
+    archived=True,
+    rows=rows,
+    build="old",
+    pair_ready=True,
+    score="old",
+    saved_build={"path": "old"},
+  )
+  job.save()
+  launch = Mock(return_value=Mock(pid=os.getpid()))
+  monkeypatch.setattr(jobs.subprocess, "Popen", launch)
+  options = dict(
+    anchors="0,1,2,3", reference_anchor_id="1", size="0.090", boundary="hold-tap"
+  )
+  with pytest.raises(ValueError, match="批次设置已改变"):
+    jobs.launch(
+      job.ds, "reconstruct", expected_config={}, reconstruction_options=options
+    )
+  with pytest.raises(ValueError, match="参数"):
+    jobs.launch(job.ds, "reconstruct", reconstruction_options=dict(options, sources=[]))
+  assert not launch.called
+  assert jobs.load(job.work / "config.json") == cfg
+  assert jobs.load(job.work / "state.json") == job.state
+  run = jobs.launch(
+    job.ds,
+    "reconstruct",
+    expected_config=cfg,
+    reconstruction_options=options,
+    regenerate=["001"],
+  )
+  new = jobs.Job(job.ds, run, -1)
+  assert new.cfg == jobs.load(job.work / "config.json")
+  assert new.build_settings() == ["1,0,2,3", "0.090", "audio" if online else "hold-tap"]
+  assert new.state["archived"] and new.state["rows"] == rows
+  assert not {
+    "build",
+    "saved_build",
+    "score",
+    "pair_ready",
+    "pi_requested",
+  }.intersection(new.state)
+  assert jobs.load(run / "regenerate.json") == ["001"]
+  assert launch.call_count == 1
+
+
+def test_x3_reconstruction_dialog_profiles_and_confirmation(batch, monkeypatch):
+  from unittest.mock import Mock
+
+  tk = pytest.importorskip("tkinter")
+  from scripts.process_workbench import specialist_workbench as ui
+
+  try:
+    root = tk.Tk()
+  except tk.TclError:
+    pytest.skip("Tk requires a display")
+  job, _ = batch
+  monkeypatch.setattr(ui, "PREFS", job.run / "prefs.json")
+  ui.save_prefs(profiles={"旧四锚点": ["0,1,2,3", "0.100", "audio"]})
+  commands = []
+
+  def scan(command, stdout, stderr):
+    commands.append(command)
+    json.dump(["001"] if "0,1,2,3" in command else [], stdout)
+    return Mock(poll=lambda: 0, returncode=0)
+
+  monkeypatch.setattr(ui.subprocess, "Popen", scan)
+  cfg = dict(job.cfg, online=True, reference_anchor_id="1")
+  trials = ["001", "002"]
+
+  def check_now(dialog):
+    dialog.after_cancel(dialog.timer)
+    dialog.check_existing()
+
+  try:
+    dialog = ui.ReconstructionDialog(root, job.ds, cfg, trials)
+    assert dialog.reference.get() == "1"
+    assert set(dialog.table.get_children()) == {ui.BASE_PROFILE, "旧四锚点"}
+    check_now(dialog)
+    assert dialog.choice is None and dialog.existing == []
+    assert "1,0,2" in commands[-1]
+    dialog.table.selection_set("旧四锚点")
+    root.update()
+    assert dialog.existing is None and dialog.start.instate(["disabled"])
+    assert dialog.reference.get() == "0"
+    check_now(dialog)
+    assert dialog.existing == ["001"] and dialog.regenerate.instate(["!disabled"])
+    dialog.var["size"].set("0")
+    assert dialog.timer is None and dialog.start.instate(["disabled"])
+    dialog.restore()
+    root.update()
+    assert dialog.options() == dialog.initial and dialog.reference.get() == "1"
+    dialog.destroy()
+    assert dialog.choice is None and cfg["reference_anchor_id"] == "1"
+    dialog = ui.ReconstructionDialog(root, job.ds, job.cfg, trials)
+    dialog.table.selection_set("旧四锚点")
+    root.update()
+    dialog.var["boundary"].set("hold-tap")
+    check_now(dialog)
+    assert "hold-tap" in commands[-1]
+    dialog.regenerate.invoke()
+    options, regenerate = dialog.choice
+    assert options["anchors"] == "0,1,2,3" and regenerate == ["001"]
+    assert ui.jobs.load(job.work / "config.json") == job.cfg
+  finally:
+    root.destroy()

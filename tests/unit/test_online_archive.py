@@ -348,3 +348,240 @@ def test_worker_cleanup_requires_current_confirmation():
       jobs.launch(ds, "archive")
     with pytest.raises(ValueError, match="确认清理"):
       jobs.launch(ds, "clean_online", expected_config=cfg, confirmed_job=confirmed)
+
+
+def test_online_source_frame_index_and_intervals():
+  import numpy as np
+  from scripts.process_workbench.online_mother import exposure_indices, intervals
+
+  origin = 41750824592
+  ns = origin + np.array([0, 33000170, 66000340, 100000520], dtype=np.int64)
+  frames = np.array([18, 19, 20, 21])
+  selected = exposure_indices(np.array([0.033000170, 0.100000520]), origin, ns)
+  assert frames[selected].tolist() == [19, 21]
+  with pytest.raises(ValueError, match="曝光"):
+    exposure_indices(np.array([0.033000171]), origin, ns)
+  assert intervals(ns, [True, False, True, True]) == [[ns[0], ns[0]], [ns[2], ns[3]]]
+  assert intervals(ns, [False] * 4) == []
+
+
+def test_online_missing_visual_width_keeps_pose():
+  import numpy as np
+  from scripts.process_workbench.online_mother import sample
+  from scripts.state import online_opening
+  from specialist_dataset import schema
+
+  t = np.arange(5) * 0.033
+  pair = ((t - 1e-9, np.full(5, 0.5)), (t[[0, 1, 3, 4]], np.full(4, -0.5)))
+  opened = online_opening(pair, t, t)
+  np.testing.assert_allclose(opened, [0.5, 0.5, np.nan, 0.5, 0.5])
+  assert np.isnan(online_opening(None, t, t)).all()
+  with pytest.raises(ValueError, match="曝光"):
+    online_opening(((t + 0.005, np.ones(5)), pair[1]), t, t)
+
+  class Reader:
+    def entity_paths(self):
+      return [schema.state_opening("right")]
+
+    def values(self, path, component, width):
+      if width == 1:
+        return t[[0, 1, 3, 4]], np.full((4, 1), 0.5)
+      if width == 3:
+        return t, np.zeros((5, 3))
+      return t, np.tile([0, 0, 0, 1], (5, 1))
+
+  tcp = sample(Reader(), t, np.eye(4))
+  assert np.isfinite(tcp[:, :9]).all()
+  np.testing.assert_allclose(tcp[:, 9], opened)
+  reader = Reader()
+  reader.entity_paths = lambda: []
+  assert np.isnan(sample(reader, t, np.eye(4))[:, 9]).all()
+
+
+def test_online_reuse_ignores_appended_batches_and_detects_changed_inputs():
+  from scripts.process_workbench.online_reconstruction import version_key
+
+  cfg = SimpleNamespace(anchor_ids="0,1,2", anchor_size="0.100")
+  row = dict(batch=FIRST, clip="001", trial="001", start_ns=100, stop_ns=200)
+  index = dict(batches={FIRST: "digest1"})
+  key = version_key(index, row, cfg)
+  index["batches"][SECOND] = "digest2"
+  assert key == version_key(index, row, cfg)
+  assert key != version_key(index, dict(row, stop_ns=199), cfg)
+  cfg.anchor_ids = "1,0,2"
+  assert key != version_key(index, row, cfg)
+  cfg.anchor_ids = "0,1,2"
+  index["batches"][FIRST] = "other"
+  assert key != version_key(index, row, cfg)
+
+
+def test_online_mother_requires_own_image_format():
+  from scripts.process_workbench.training_export_settings import mother_recipe, validate
+
+  opts = dict(
+    mother=True,
+    online=True,
+    prompt="test",
+    task="test",
+    split_file="",
+    validation_percent=10,
+    recipes=[mother_recipe(True)],
+  )
+  validate(opts)
+  assert opts["recipes"][0]["width"] == 960
+  opts["online"] = False
+  with pytest.raises(ValueError, match="采集模式"):
+    validate(opts)
+
+
+def test_reference_change_keeps_archive_and_never_requests_transfer(tmp_path):
+  ds = tmp_path / "test"
+  work = jobs.location(ds)
+  work.mkdir(parents=True)
+  cfg = dict(
+    jobs.DEFAULT,
+    online=True,
+    x3_only=True,
+    batch=FIRST,
+    date=DAY,
+    sources=["/unavailable"],
+  )
+  jobs.write_json(work / "config.json", cfg)
+  jobs.write_json(
+    work / "state.json",
+    dict(archived=True, build="run", build_rows={"001": {}}, rows=[{"trial": "001"}]),
+  )
+  with pytest.raises(ValueError, match="参考锚点"):
+    jobs.set_online_reference(ds, cfg, "99")
+  jobs.set_online_reference(ds, cfg, "1")
+  s = jobs.load(work / "state.json")
+  assert s["archived"] and s["rows"] == [{"trial": "001"}]
+  assert "build" not in s and "build_rows" not in s and "pi_requested" not in s
+  assert jobs.ordered_anchor_ids(jobs.load(work / "config.json")) == "1,0,2"
+
+
+def test_vicon_sync_uses_original_clip_and_first_udp_arrival():
+  from scripts.process_workbench.online_vicon import clock_offset
+
+  row = dict(
+    trial="018", clip="002", batch=FIRST, start_ns=1000000000, stop_ns=3000000000
+  )
+  session = dict(boot_id="boot", clock="CLOCK_MONOTONIC")
+  manifest = dict(row, origin_pi_ns=1020000000)
+  sync = dict(
+    session,
+    session=FIRST,
+    clip=2,
+    pi_start_ns=row["start_ns"],
+    pi_stop_ns=row["stop_ns"],
+    pc_start_ns=500000000,
+    pc_minus_pi_ns=-500000000,
+    first_udp_pc_ns=506000000,
+    first_udp_from_start_ns=6000000,
+    status="complete",
+    pose_gap_over_100ms=False,
+  )
+  assert clock_offset(row, session, manifest, sync) == pytest.approx(0.014)
+  for bad in (
+    dict(boot_id="another"),
+    dict(clip=18),
+    dict(session=SECOND),
+    dict(pi_stop_ns=3000000001),
+    dict(status="incomplete"),
+    dict(pose_gap_over_100ms=True),
+    dict(first_udp_from_start_ns=0),
+  ):
+    with pytest.raises(ValueError, match="同步记录"):
+      clock_offset(row, session, manifest, dict(sync, **bad))
+
+
+def test_vicon_metrics_separate_scale_rejections_and_calibration(tmp_path, monkeypatch):
+  import numpy as np
+  from scripts.process_workbench import online_vicon as scoring
+
+  (tmp_path / "calibration.json").write_text('{"lever_m":[0,0,0]}')
+  (tmp_path / "scores").mkdir()
+  results = {}
+  samples = {}
+  for n, stage, status, error in (
+    ("001", "candidate", "pass", 100),
+    ("002", "holdout", "pass", 2),
+    ("003", "holdout", "scale_rejected", 8),
+  ):
+    results[n] = dict(stage=stage, status=status)
+    samples[n] = np.full(3, error, dtype=float)
+    if status == "pass":
+      np.savez(
+        tmp_path / "scores" / f"{n}_{stage}.npz", times=np.arange(3), ate_mm=samples[n]
+      )
+  monkeypatch.setattr(
+    scoring, "residuals", lambda e, _window, _lever: (1.0, np.arange(3), e, e, e)
+  )
+  stats = scoring.diagnostics(tmp_path, results, samples, dict.fromkeys(results))
+  assert stats["all_holdouts"]["p50_mm"] == 5
+  assert stats["all_holdouts"]["frames"] == 6
+  assert stats["passed_holdouts"]["p50_mm"] == 2
+  assert stats["passed_holdouts"]["trials"] == 1
+
+
+def test_sd57_matches_have_original_frame_ids_without_preroll(tmp_path):
+  import json
+
+  from scripts.process_workbench.image_config import SD57_MODE
+  from scripts.process_workbench.online_base import read_clip
+  from scripts.process_workbench.online_reconstruction import state_scale
+
+  window = dict(
+    mode=SD57_MODE,
+    ok=True,
+    start_ns=120,
+    stop_ns=190,
+    streams={"x3": dict(first_frame=2, last_frame=3, frames=2)},
+    sd_imu=dict(calibration=dict(mode=SD57_MODE, tactile_center_add_ns=2)),
+  )
+  (tmp_path / "window.json").write_text(json.dumps(window))
+  (tmp_path / "x3").mkdir()
+  (tmp_path / "x3/frames.csv").write_text(
+    "frame,exposure_center_pi_ns,duration_s\n0,60,0.01\n1,90,0.01\n2,130,0.02\n3,160,0.01\n4,200,0.01\n"
+  )
+  for sensor in ("0013", "0014"):
+    folder = tmp_path / f"tactile_{sensor}"
+    folder.mkdir()
+    (folder / "frames.csv").write_text("frame,pi_ns\n0,128\n1,158\n")
+  matches = tmp_path / "center_matches.csv"
+  matches.write_text(
+    "frame,exposure_center_pi_ns,valid,frame_0013,frame_0014,delta_ms_0013,delta_ms_0014\n"
+    "2,130,1,0,0,0,0\n3,160,1,1,1,0,0\n"
+  )
+  _, selected, ns, _ = read_clip(tmp_path)
+  assert ns.tolist() == [130, 160]
+  assert selected[0]["exposure_ms"] == 20
+  assert selected[1]["center_pi_ns_0014"] == 160
+  (tmp_path / "online.json").write_text(json.dumps(dict(mode=SD57_MODE)))
+  assert state_scale(tmp_path) == 3
+  matches.write_text(matches.read_text().replace("3,160", "3,161"))
+  with pytest.raises(ValueError, match="帧表"):
+    read_clip(tmp_path)
+
+
+def test_usb_matches_still_include_preroll(tmp_path):
+  import json
+
+  from scripts.process_workbench.online_base import read_clip
+  from scripts.process_workbench.online_reconstruction import state_scale
+
+  w = dict(
+    ok=True,
+    start_ns=11,
+    stop_ns=35,
+    streams=dict(x3=dict(first_frame=1, last_frame=2, frames=2)),
+  )
+  (tmp_path / "window.json").write_text(json.dumps(w))
+  (tmp_path / "center_sync.json").write_text('{"parameters": {"usb": true}}')
+  (tmp_path / "center_matches.csv").write_text(
+    "frame,exposure_center_pi_ns,valid\n0,10,0\n1,20,1\n2,30,1\n3,40,0\n"
+  )
+  _, _, ns, params = read_clip(tmp_path)
+  assert ns.tolist() == [20, 30] and params["usb"]
+  (tmp_path / "online.json").write_text("{}")
+  assert state_scale(tmp_path) == 2

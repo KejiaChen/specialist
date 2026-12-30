@@ -133,6 +133,7 @@ def blueprint_for_slots(
   slots: list[str],
   anchor_tag_ids: Iterable[int] = (),
   anchor_tag_size: float = 0.1,
+  tactile: bool = False,
 ) -> rrb.Blueprint:
   """A 3D view beside one image column per camera."""
   image_columns = [
@@ -149,6 +150,35 @@ def blueprint_for_slots(
     )
     for slot in slots
   ]
+  if tactile:
+    if len(slots) != 1:
+      raise ValueError("Online tactile replay requires a single X3")
+    return rrb.Blueprint(
+      rrb.Horizontal(
+        _scene(slots, anchor_tag_ids, anchor_tag_size, excluded=["- /tactile/**"]),
+        rrb.Vertical(
+          rrb.Horizontal(
+            *[
+              rrb.Spatial2DView(
+                name=f"X3 · {lens}",
+                origin=f"/{schema.lens(slots[0], lens)}",
+                overrides=_hidden_overlay_overrides(slots[0], lens),
+              )
+              for lens in schema.LENSES
+            ]
+          ),
+          rrb.Horizontal(
+            *[
+              rrb.Spatial2DView(name=f"触觉 · {sensor}", origin=f"/tactile/{sensor}")
+              for sensor in ("0013", "0014")
+            ]
+          ),
+          row_shares=[1.4, 1],
+        ),
+        column_shares=[1, 1.35],
+      ),
+      *_panels(),
+    )
   return rrb.Blueprint(
     rrb.Horizontal(
       _scene(slots, anchor_tag_ids, anchor_tag_size),

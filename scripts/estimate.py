@@ -57,7 +57,7 @@ def _print_capture_diagnostics(
     )
 
 
-def main(args: Args) -> None:
+def main(args: Args, *, persistent_flow: bool = False) -> None:
   sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
   validate(args)
   stage = tempfile.TemporaryDirectory(prefix="lenses-")
@@ -135,10 +135,17 @@ def main(args: Args) -> None:
     return camera
 
   try:
-    with ThreadPoolExecutor(max_workers=concurrent) as prep_pool:
-      cameras = list(prep_pool.map(_prep_one, slots))
+    if persistent_flow:
+      # The engine is thread-local. Reuse the batch's calling thread across trials.
+      if len(slots) != 1:
+        raise ValueError("Persistent online flow requires one camera")
+      cameras = [_prep_one(slots[0])]
+    else:
+      with ThreadPoolExecutor(max_workers=concurrent) as prep_pool:
+        cameras = list(prep_pool.map(_prep_one, slots))
   finally:
-    gpu_flow.shutdown()
+    if not persistent_flow:
+      gpu_flow.shutdown()
     release_videos()
     stage.cleanup()
   mark("cameras prepared")
@@ -196,6 +203,7 @@ def main(args: Args) -> None:
     blueprint_for_slots(
       [c.slot for c in estimate.cameras],
       anchor_tag_ids=sorted(estimate.world_T_anchor),
+      tactile=(args.base.parent.parent / "online.json").is_file(),
       anchor_tag_size=args.anchor.tag_size,
     ).save(schema.APPLICATION_ID, str(pending))
     pending.replace(rbl)

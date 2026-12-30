@@ -1,5 +1,7 @@
 """Protocol tests with a local device double. No real SSH or camera operations."""
 
+import io
+import json
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -84,6 +86,35 @@ def test_scan_and_rollover_are_separate(direct):
   remote.item["completed"] = 1
   assert pi_transfer.scan(request)["batches"][0]["phase"] == "READY"
   assert remote.requests[-3:] == ["scan", "rotate", "scan"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_rollover_progress_requires_final_ack(direct, monkeypatch, interrupted):
+  _, remote, _ = direct
+  remote.item = dict(batch=FIRST, phase="ACTIVE", completed=1)
+  request = dict(connection=remote.connection, item=dict(remote.item))
+  original = remote.request
+
+  def send(op, **kw):
+    reply = original(op, **kw)
+    if op != "rotate":
+      return reply
+    assert kw["progress"] is True
+    data = b"" if interrupted else json.dumps(reply).encode() + b"\n"
+    remote.proc = SimpleNamespace(stdout=io.BytesIO(data))
+    return dict(batch=FIRST, audited=1, total=1)
+
+  monkeypatch.setattr(remote, "request", send)
+  report = Mock()
+  if interrupted:
+    with pytest.raises(ValueError, match="收尾连接中断"):
+      pi_transfer.scan(request, on_progress=report)
+  else:
+    assert (
+      pi_transfer.scan(request, on_progress=report)["batches"][0]["phase"] == "READY"
+    )
+  report.assert_called_once_with(1, 1)
+  assert remote.requests.count("rotate") == 1
 
 
 def test_direct_then_local_then_append(direct):
@@ -279,3 +310,110 @@ def test_trial_progress_handles_interleaved_files_and_resume(direct, monkeypatch
   with pytest.raises(ValueError, match="SHA-256"):
     online.verify_raw(raw, files, common, job.progress, trials=2)
   assert events[-1][2:] == (1, 2)
+
+
+def test_partial_review_keeps_original_clip_numbers(direct, monkeypatch):
+  job, remote, _ = direct
+  remote.item = dict(batch=FIRST, phase="ACTIVE", completed=3)
+  request = dict(connection=remote.connection, item=dict(remote.item))
+  original = remote.request
+
+  def respond(op, **kw):
+    if op == "rotate":
+      remote.item = dict(
+        batch=FIRST,
+        phase="PARTIAL",
+        episodes=2,
+        total=3,
+        accepted_ids=[1, 3],
+        failed={"002": "no timing anchor"},
+      )
+      return dict(batch=FIRST)
+    return original(op, **kw)
+
+  monkeypatch.setattr(remote, "request", respond)
+  assert pi_transfer.scan(request)["batches"][0]["phase"] == "PARTIAL"
+  job.cfg.update(pi_count=2, pi_accepted_ids=[1, 3])
+  pi_transfer.ready(remote, job.cfg)
+  with pytest.raises(ValueError, match="禁止清理"):
+    pi_transfer.clean_device(job, {})
+  with pytest.raises(ValueError, match="未就绪"):
+    pi_transfer.ready(remote, dict(job.cfg, pi_accepted_ids=[1, 2]))
+  files = {"003/x3/a": {}, "001/x3/b": {}, "session.json": {}}
+  entries = list(online.trial_files(files, 2, FIRST, "接收", Mock(), ids=[1, 3]))
+  assert [name for name, _ in entries] == ["session.json", "001/x3/b", "003/x3/a"]
+  for ids in ([1, 2], [1, 1], [3, 1], [1, 3, 5], [True, 3]):
+    with pytest.raises(ValueError):
+      list(online.trial_files(files, 2, FIRST, "接收", Mock(), ids=ids))
+
+
+@pytest.mark.parametrize(
+  "good,bad", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_selective_prompts_are_independent(direct, monkeypatch, good, bad):
+  job, device, _ = direct
+  app = SimpleNamespace(ds=job.ds, cfg=job.cfg, root=None)
+  key = dict(failed=["001", "002"], discardable=["001", "002"])
+  state = dict(
+    job="archive-job",
+    cleanup_key=dict(
+      groups={FIRST: key, SECOND: dict(failed=["001"], discardable=["001"])}
+    ),
+    rows=[dict(batch=FIRST), dict(batch=SECOND)],
+    source_bytes=111,
+  )
+  ask = Mock(side_effect=[good, bad])
+  launch = Mock()
+  monkeypatch.setattr(online_dialog.messagebox, "askyesno", ask)
+  monkeypatch.setattr(jobs, "launch", launch)
+  online_dialog.confirm_cleanup(app, state)
+  assert ask.call_count == 2
+  assert all(c.kwargs["default"] == "no" for c in ask.call_args_list)
+  assert "3 段" in ask.call_args.args[1]
+  assert "#002" in ask.call_args.args[1] and SECOND in ask.call_args.args[1]
+  if not good and not bad:
+    launch.assert_not_called()
+  else:
+    assert launch.call_args.kwargs["cleanup_choices"] == dict(
+      remove_accepted=good,
+      discard={FIRST: ["001", "002"], SECOND: ["001"]} if bad else {},
+    )
+
+
+def test_group_archive_and_clean(direct, monkeypatch):
+  job, device, _ = direct
+  common = online.tools()[0]
+  make_transfer(device.root, SECOND)
+  manifests = {
+    n: online.receipt(device.root, n, common)["manifest"] for n in (FIRST, SECOND)
+  }
+  job.cfg.update(batch=SECOND, pi_recovered=[dict(batch=FIRST, episodes=1)])
+  original = device.request
+
+  def respond(op, **kw):
+    if op == "scan":
+      return dict(
+        capture="ready",
+        batches=[
+          dict(batch=n, phase="READY", episodes=1, recovered=n == FIRST)
+          for n in (FIRST, SECOND)
+        ],
+      )
+    if op == "begin":
+      device.requests.append(op)
+      device.name = kw["batch"]
+      return dict(token=f"{len(device.requests):032x}", manifest=manifests[device.name])
+    return original(op, **kw)
+
+  def receive(key, target, item):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target.write_bytes((device.root / "raw" / device.name / key).read_bytes())
+
+  monkeypatch.setattr(device, "request", respond)
+  monkeypatch.setattr(device, "receive", receive)
+  key = archive(job)
+  assert list(key["groups"]) == [FIRST, SECOND]
+  assert [r["batch"] for r in job.state["rows"]] == [FIRST, SECOND]
+  assert [r["trial"] for r in job.state["rows"]] == ["001", "002"]
+  job.execute("clean_online")
+  assert [r["batch"] for r in device.receipts if r["cleanup"]] == [FIRST, SECOND]

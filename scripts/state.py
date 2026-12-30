@@ -57,9 +57,9 @@ from specialist.vi_ba.geometry import canonical
 from specialist.vi_ba.single_camera import stage_timer
 
 if __package__:
-  from .process_workbench.image_config import CURRENT, STATE_HZ
+  from .process_workbench.vision.image_config import CURRENT, STATE_HZ
 else:
-  from process_workbench.image_config import CURRENT, STATE_HZ
+  from process_workbench.vision.image_config import CURRENT, STATE_HZ
 
 Float64Array = npt.NDArray[np.float64]
 Int64Array = npt.NDArray[np.int64]
@@ -121,6 +121,28 @@ def finger_pair(estimate: Recording, slot: str) -> tuple[Any, Any]:
     for part in FINGER_JOINTS
   )
   return finger(left[0], left[1][:, 0]), finger(right[0], right[1][:, 0])
+
+
+def online_opening(pair, exposures, at):
+  """Interpolate only between adjacent X3 observations of both fingers."""
+  if pair is None:
+    return np.full(len(at), np.nan)
+  clock = np.rint(exposures * 1e9).astype(np.int64)
+  angles = []
+  for t, values in pair:
+    ns = np.rint(t * 1e9).astype(np.int64)
+    # The solver serializes seconds by truncation, which can lose one ns.
+    index = np.searchsorted(clock, ns - 1)
+    if (
+      np.any(index >= len(clock))
+      or np.any(np.abs(clock[index] - ns) > 1)
+      or np.any(np.diff(index) <= 0)
+    ):
+      raise ValueError("视觉开度与 X3 曝光时刻不符")
+    dense = np.full(len(clock), np.nan)
+    dense[index] = values
+    angles.append(np.interp(at, exposures, dense, left=np.nan, right=np.nan))
+  return (angles[0] - angles[1]) / 2
 
 
 def stored_width(session: SessionRecording, slots: list[str], scale: int) -> int:
@@ -426,17 +448,23 @@ def main(args: Args) -> None:
   urdf = resolve_urdf_path(args.urdf_path)
   estimate = Recording(estimate_path)
   digest = same_urdf(estimate, slots, urdf)
+  manifest = json.loads(args.trial_manifest.read_text()) if args.trial_manifest else {}
+  online = manifest.get("online") is True
   grippers: dict[str, State] = {}
   fingers: dict[str, tuple[Any, Any]] = {}
   for slot in slots:
     with refusing(slot):
-      fingers[slot] = finger_pair(estimate, slot)
+      try:
+        fingers[slot] = finger_pair(estimate, slot)
+      except KeyError, ValueError:
+        if not online:
+          raise
+        print(f"{slot} 缺少双指视觉角度，保留位姿")
       grippers[slot] = gripper_state(estimate, slot)
   lap("gripper states")
   if args.trial_manifest is not None:
     if args.audio_source is not None:
       raise SystemExit("请选择 trial-manifest 或 audio-source 中的一种")
-    manifest = json.loads(args.trial_manifest.read_text())
     if (
       manifest.get("status") != "ready"
       or manifest.get("session_id") != session.session_id
@@ -446,7 +474,7 @@ def main(args: Args) -> None:
     if not np.isfinite([start, end]).all() or not 0 <= start < end:
       raise SystemExit("试次清单的任务时间窗无效")
     boundaries = (start, end)
-    print(f"试次 {manifest['trial']} 音频窗口 {start:.3f} .. {end:.3f} s")
+    print(f"试次 {manifest['trial']} 有效窗口 {start:.3f} .. {end:.3f} s")
   elif args.audio_source is not None:
     with refusing():
       boundaries = session.audio_marker_window(args.audio_source)
@@ -481,10 +509,23 @@ def main(args: Args) -> None:
     # Exclude the first impact sample even when the requested margin is zero.
     boundaries = (last_hold + args.margin, burst.start - max(args.margin, 1e-9))
 
-  window = usable_window(boundaries, times, keyframes, fingers)
+  if online:
+    if len(slots) != 1:
+      raise SystemExit("在线采集仅支持单机 X3")
+    slot = slots[0]
+    window = (
+      max(boundaries[0], times[slot][0], keyframes[slot][0]),
+      min(boundaries[1], times[slot][-1], keyframes[slot][-1]),
+    )
+  else:
+    window = usable_window(boundaries, times, keyframes, fingers)
   lap("window")
   with refusing():
-    frames = image_frames(times, fps, window)
+    frames = (
+      {s: np.arange(len(t)) for s, t in times.items()}
+      if online
+      else image_frames(times, fps, window)
+    )
   left, right = hand_slots(
     slots, keyframes, {s: poses.kf_translations_by_slot[s] for s in slots}
   )
@@ -499,9 +540,11 @@ def main(args: Args) -> None:
   )
   account = layer_account(args, estimate, digest, session, layer, window, covered)
 
+  if online:
+    account.update(state_boundary="online", origin_pi_ns=manifest["origin_pi_ns"])
   if args.trial_manifest is not None:
     account.update(
-      trial_manifest=str(args.trial_manifest),
+      trial_manifest="online.json" if online else str(args.trial_manifest),
       marker_start_s=boundaries[0],
       marker_end_s=boundaries[1],
     )
@@ -548,8 +591,13 @@ def main(args: Args) -> None:
     all_rows, (t, position, quaternion, lin_vel, ang_vel) = states[slot]
     held = (all_rows >= lo) & (all_rows <= hi)
     state = (t[held], position[held], quaternion[held], lin_vel[held], ang_vel[held])
-    with refusing(slot):
-      opened = opening(*fingers[slot], state[0])
+    valid = None
+    if online:
+      opened = online_opening(fingers.get(slot), times[slot], state[0])
+      valid = np.isfinite(opened)
+    else:
+      with refusing(slot):
+        opened = opening(*fingers[slot], state[0])
     chunks += hand_chunks(
       hand,
       slot,
@@ -560,6 +608,7 @@ def main(args: Args) -> None:
       state,
       opened,
       width,
+      opening_valid=valid,
     )
     print(
       f"  {hand} ({slot}): {len(blobs)} images, {sum(map(len, blobs)) / 1e6:.1f} MB, "

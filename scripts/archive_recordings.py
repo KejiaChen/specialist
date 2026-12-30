@@ -9,8 +9,8 @@ from pathlib import Path
 if not __package__:
   sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.process_workbench.workbench_archive import archive, inspect
-from scripts.process_workbench.workbench_jobs import DEFAULT, location, lock, validate
+from scripts.process_workbench.core.jobs import DEFAULT, location, lock, validate
+from scripts.process_workbench.ingestion.offline_archive import archive, inspect
 from scripts.utils.archive_exclusions import RECORDER_ROOT
 from scripts.utils.cleanup_archived_insv import eligible, local_volumes
 

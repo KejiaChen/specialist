@@ -172,6 +172,34 @@ def _align(src: Float64Array, dst: Float64Array, with_scale: bool = True) -> Ali
   return Alignment(scale, rotation, translation, weights, residual_mm)
 
 
+def fit_camera_trajectory(
+  positions: Float64Array,
+  rotations: Float64Array,
+  markers: Float64Array,
+  lever: Float64Array | None,
+) -> tuple[Alignment, Alignment, Float64Array]:
+  """Use exactly the same rigid fits for scoring and rejected-trial diagnostics."""
+  baseline = _align(positions, markers, with_scale=False)
+  refined = baseline
+  if lever is None:
+    for _ in range(2):
+      lever = solve_lever_arm(
+        positions, rotations, markers, refined.rotation, refined.weights
+      )
+      refined = _align(positions + rotations @ lever, markers, with_scale=False)
+  else:
+    refined = _align(positions + rotations @ lever, markers, with_scale=False)
+  assert lever is not None
+  return baseline, refined, lever
+
+
+def camera_reference(
+  fit: Alignment, markers: Float64Array, rotations: Float64Array, lever: Float64Array
+) -> Float64Array:
+  """Map Vicon markers back to camera origins in the reconstruction world."""
+  return (fit.rotation.T @ (markers - fit.translation).T).T - rotations @ lever
+
+
 def _ate_str(a: Alignment) -> str:
   p50, p90, p99 = np.percentile(a.ate_mm, [50, 90, 99])
   return f"ATE mm p50/p90/p99 {p50:.1f}/{p90:.1f}/{p99:.1f} inliers={a.inliers}/{len(a.weights)}"
@@ -369,35 +397,13 @@ def main(argv: list[str] | None = None) -> None:
       f"no keyframe resolves inside {target}'s tracked mocap coverage; nothing to score"
     )
 
-  # A rigid alignment cannot hide a scale error inside the fit.
-  baseline = _align(kf_positions[idx], mocap_positions[idx], with_scale=False)
-  print(f"SE3 poses={len(idx)} {_ate_str(baseline)}")
-
-  lever_arm = (
-    None if args.lever_arm is None else np.asarray(args.lever_arm, dtype=np.float64)
+  baseline, refined, lever_arm = fit_camera_trajectory(
+    kf_positions[idx],
+    kf_rotations[idx],
+    mocap_positions[idx],
+    None if args.lever_arm is None else np.asarray(args.lever_arm, dtype=np.float64),
   )
-  refined = baseline
-  if lever_arm is None:
-    lever_arm = np.zeros(3)
-    for _ in range(2):
-      lever_arm = solve_lever_arm(
-        kf_positions[idx],
-        kf_rotations[idx],
-        mocap_positions[idx],
-        refined.rotation,
-        refined.weights,
-      )
-      refined = _align(
-        kf_positions[idx] + kf_rotations[idx] @ lever_arm,
-        mocap_positions[idx],
-        with_scale=False,
-      )
-  else:
-    refined = _align(
-      kf_positions[idx] + kf_rotations[idx] @ lever_arm,
-      mocap_positions[idx],
-      with_scale=False,
-    )
+  print(f"SE3 poses={len(idx)} {_ate_str(baseline)}")
   r_mm = lever_arm * 1000
   print(
     f"SE3 lever-arm r=[{r_mm[0]:.1f} {r_mm[1]:.1f} {r_mm[2]:.1f}]mm {_ate_str(refined)}"
@@ -419,9 +425,9 @@ def main(argv: list[str] | None = None) -> None:
   # Overlay poses in the run's world; rotations omit the marker-to-gripper rotation.
   slerp = Slerp(body.times, Rot.from_quat(body.quaternions))
   ghost_rot = slerp(np.clip(kf_times[idx], body.times[0], body.times[-1])).as_matrix()
-  ghost_pos = (
-    refined.rotation.T @ (mocap_positions[idx] - refined.translation).T
-  ).T - kf_rotations[idx] @ lever_arm
+  ghost_pos = camera_reference(
+    refined, mocap_positions[idx], kf_rotations[idx], lever_arm
+  )
   poses = np.empty((len(idx), 4, 4))
   for n in range(len(idx)):
     poses[n] = np.eye(4)

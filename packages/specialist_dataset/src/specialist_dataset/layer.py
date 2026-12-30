@@ -63,6 +63,8 @@ def hand_chunks(
   state: State,
   opening_rows: Float64Array,
   width: int,
+  *,
+  opening_valid: npt.NDArray[np.bool_] | None = None,
 ) -> list[Chunk]:
   """Every chunk the layer holds for one hand, each series at its measured times."""
   t, position, quaternion, lin_vel, ang_vel = state
@@ -70,16 +72,21 @@ def hand_chunks(
   # One image plane holds both hands, left then right.
   column = float(schema.HANDS.index(hand) * width)
   index = clock(t, rows)
+  opening_index = index
+  if opening_valid is not None:
+    opening_index = clock(t[opening_valid], rows[opening_valid])
+    opening_rows = opening_rows[opening_valid]
   normalized = normalize_opening(opening_rows)
   joints = {joint.name: joint for joint in tree.joints()}
   return [
     *[
       Chunk.from_columns(
         schema.state_finger(hand, name),
-        indexes=index,
+        indexes=opening_index,
         columns=joints[name].compute_transform_columns(angle.tolist(), clamp=False),
       )
       for name, angle in zip(FINGER_JOINTS, (opening_rows, -opening_rows), strict=True)
+      if opening_rows.size
     ],
     Chunk.from_columns(
       schema.state_hand(hand),
@@ -120,14 +127,15 @@ def hand_chunks(
     ),
     *[
       Chunk.from_columns(
-        path(hand), indexes=index, columns=rr.Scalars.columns(scalars=values)
+        path(hand), indexes=axis, columns=rr.Scalars.columns(scalars=values)
       )
-      for path, values in (
-        (schema.state_lin_vel, lin_vel),
-        (schema.state_ang_vel, ang_vel),
-        (schema.state_opening, normalized[:, None]),
-        (schema.state_opening_rad, opening_rows[:, None]),
+      for path, values, axis in (
+        (schema.state_lin_vel, lin_vel, index),
+        (schema.state_ang_vel, ang_vel, index),
+        (schema.state_opening, normalized[:, None], opening_index),
+        (schema.state_opening_rad, opening_rows[:, None], opening_index),
       )
+      if len(values)
     ],
   ]
 
